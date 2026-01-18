@@ -1,0 +1,99 @@
+<Page x:Class="ChatApp.Pages.ChatPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:controls="using:CommunityToolkit.WinUI.UI.Controls"
+      xmlns:animations="using:CommunityToolkit.WinUI.UI.Animations"
+      Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Messages Area -->
+        <ScrollViewer x:Name="MessagesScrollViewer"
+                      Grid.Row="0"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
+                      ZoomMode="Disabled">
+            <StackPanel x:Name="MessagesPanel"
+                       Padding="16"
+                       Spacing="16">
+                <!-- Messages will be added here dynamically -->
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Input Area -->
+        <Border Grid.Row="1"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="0,1,0,0">
+            <Grid Padding="16"
+                  ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <TextBox x:Name="MessageInput"
+                         Grid.Column="0"
+                         PlaceholderText="Type your message... (Enter to send, Shift+Enter for new line)"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         MinHeight="40"
+                         MaxHeight="120"
+                         VerticalAlignment="Center"
+                         KeyDown="MessageInput_KeyDown"/>
+
+                <Button x:Name="SendButton"
+                        Grid.Column="1"
+                        Content="Send"
+                        Click="SendButton_Click"
+                        IsEnabled="True"
+                        MinWidth="80"
+                        VerticalAlignment="Center"/>
+            </Grid>
+        </Border>
+
+        <!-- Loading Indicator -->
+        <ProgressRing x:Name="LoadingIndicator"
+                      Grid.Row="0"
+                      Width="40"
+                      Height="40"
+                      IsActive="False"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      Visibility="Collapsed"/>
+
+        <!-- Error Message -->
+        <Border x:Name="ErrorBorder"
+                Grid.Row="0"
+                Background="#DC3545"
+                Padding="12"
+                Margin="16"
+                CornerRadius="4"
+                Visibility="Collapsed"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Top">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="ErrorText"
+                          Grid.Column="0"
+                          Foreground="White"
+                          TextWrapping="Wrap"/>
+                <Button x:Name="ErrorCloseButton"
+                        Grid.Column="1"
+                        Content="✕"
+                        Background="Transparent"
+                        Foreground="White"
+                        BorderThickness="0"
+                        Click="ErrorCloseButton_Click"
+                        Margin="8,0,0,0"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Page>
