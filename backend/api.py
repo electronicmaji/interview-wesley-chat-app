@@ -25,11 +25,29 @@ def initialize() -> bool:
     
     try:
         # Load environment variables
-        load_dotenv()
+        # Try loading from backend directory first, then parent directories
+        import pathlib
+        backend_dir = pathlib.Path(__file__).parent
+        env_path = backend_dir / ".env"
+        
+        # Try backend/.env first, then search parent directories
+        if env_path.exists():
+            load_dotenv(dotenv_path=env_path)
+        else:
+            # Try project root .env
+            root_env = backend_dir.parent / ".env"
+            if root_env.exists():
+                load_dotenv(dotenv_path=root_env)
+            else:
+                # Fall back to default behavior (searches current dir and parents)
+                load_dotenv()
         
         # Initialize Anthropic client
         api_key = os.getenv("ANTHROPIC_API_KEY")
         if not api_key:
+            print("ERROR: ANTHROPIC_API_KEY not found in environment variables.")
+            print(f"Please create a .env file in the backend directory ({backend_dir}) or project root.")
+            print("The .env file should contain: ANTHROPIC_API_KEY=sk-ant-your-key-here")
             return False
         
         client = Anthropic(api_key=api_key)
@@ -37,6 +55,8 @@ def initialize() -> bool:
         return True
     except Exception as e:
         print(f"Initialization error: {e}")
+        import traceback
+        traceback.print_exc()
         return False
 
 def send_message(user_message: str) -> str:
@@ -117,9 +137,19 @@ def start_streaming_chat(user_message: str) -> bool:
             ) as stream:
                 for event in stream:
                     if event.type == "content_block_start":
+                        # event.content_block is an object (ThinkingBlock or TextBlock), access .type attribute directly
+                        block_type = "unknown"
+                        try:
+                            if hasattr(event, "content_block") and event.content_block is not None:
+                                # Access .type attribute directly - it's an object, not a dict
+                                block_type = event.content_block.type
+                        except Exception as e:
+                            print(f"Error accessing content_block.type: {e}")
+                            block_type = "unknown"
+                        
                         chunk_queue.put({
                             "type": "block_start",
-                            "block_type": event.content_block.type
+                            "block_type": block_type
                         })
                     elif event.type == "content_block_delta":
                         if hasattr(event.delta, "thinking") and event.delta.thinking:
@@ -134,9 +164,10 @@ def start_streaming_chat(user_message: str) -> bool:
                                 "text": event.delta.text
                             })
                     elif event.type == "content_block_stop":
+                        # For content_block_stop, we don't need the block type
+                        # Just mark that the block stopped
                         chunk_queue.put({
-                            "type": "block_stop",
-                            "block_type": getattr(event, "content_block", {}).get("type", "unknown")
+                            "type": "block_stop"
                         })
                     elif event.type == "message_stop":
                         chunk_queue.put({

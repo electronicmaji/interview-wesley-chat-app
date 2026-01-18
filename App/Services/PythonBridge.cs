@@ -1,54 +1,94 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using ChatApp.Models;
 using Microsoft.Win32;
-using Python.Runtime;
 
 namespace ChatApp.Services
 {
-    public class PythonBridge
+    public class PythonBridge : IDisposable
     {
         private bool _isInitialized = false;
-        private dynamic? _apiModule = null;
+        
+        public bool IsInitialized => _isInitialized;
+        private Process? _pythonProcess = null;
+        private readonly HttpClient _httpClient;
         private readonly string _backendPath;
+        private readonly string _pythonExePath;
+        private const string BaseUrl = "http://localhost:8765";
+        private const int ServerStartupTimeout = 10000; // 10 seconds
 
         public PythonBridge()
         {
-            // Get the backend directory path
-            // Try multiple strategies to find the backend directory
-            var currentDir = Directory.GetCurrentDirectory();
-            var projectRoot = currentDir;
+            // Find backend directory - it should be at the project root (same level as App directory)
+            _backendPath = FindBackendDirectory() ?? throw new Exception("Backend directory not found. Please ensure the 'backend' folder exists at the project root.");
+
+            // Find Python executable - validate it actually works
+            _pythonExePath = FindPythonExecutable() ?? throw new Exception("Python executable not found. Please ensure Python 3.8 or later is installed. Install from https://www.python.org/downloads/ (not the Microsoft Store).");
             
-            // Strategy 1: Look for backend directory relative to current directory
-            if (Directory.Exists(Path.Combine(currentDir, "backend")))
+            // Verify the Python executable actually works (not a Store alias)
+            if (!ValidatePythonExecutable(_pythonExePath))
             {
-                _backendPath = Path.Combine(currentDir, "backend");
+                throw new Exception($"Found Python at '{_pythonExePath}' but it appears to be a Windows Store alias (non-functional). Please install Python from https://www.python.org/downloads/ or disable Store aliases in Settings > Apps > Advanced app settings > App execution aliases.");
             }
-            // Strategy 2: Go up one level (if running from App/bin)
-            else if (Directory.Exists(Path.Combine(Directory.GetParent(currentDir)?.FullName ?? "", "backend")))
+
+            // Create HttpClient with timeout
+            _httpClient = new HttpClient
             {
-                _backendPath = Path.Combine(Directory.GetParent(currentDir)?.FullName ?? "", "backend");
+                Timeout = TimeSpan.FromSeconds(30),
+                BaseAddress = new Uri(BaseUrl)
+            };
+        }
+
+        private string? FindBackendDirectory()
+        {
+            // Strategy 1: Check current working directory
+            var currentDir = Directory.GetCurrentDirectory();
+            var backendPath = Path.Combine(currentDir, "backend");
+            if (Directory.Exists(backendPath))
+            {
+                return backendPath;
             }
-            // Strategy 3: Go up two levels (if running from App/bin/Release/net8.0...)
-            else
+
+            // Strategy 2: Check parent of current directory
+            var parentDir = Directory.GetParent(currentDir)?.FullName;
+            if (parentDir != null)
             {
-                var parent = Directory.GetParent(currentDir)?.Parent?.FullName;
-                if (parent != null && Directory.Exists(Path.Combine(Directory.GetParent(parent)?.FullName ?? "", "backend")))
+                backendPath = Path.Combine(parentDir, "backend");
+                if (Directory.Exists(backendPath))
                 {
-                    _backendPath = Path.Combine(Directory.GetParent(parent)?.FullName ?? "", "backend");
-                }
-                else
-                {
-                    // Fallback: assume backend is sibling to App directory
-                    var appDir = AppDomain.CurrentDomain.BaseDirectory;
-                    var rootDir = Directory.GetParent(appDir)?.Parent?.Parent?.Parent?.FullName;
-                    _backendPath = rootDir != null ? Path.Combine(rootDir, "backend") : Path.Combine(currentDir, "backend");
+                    return backendPath;
                 }
             }
+
+            // Strategy 3: Navigate up from AppDomain.CurrentDomain.BaseDirectory (where app is running)
+            // App is typically in App\bin\x64\Debug\net8.0-windows10.0.19041.0\
+            // We need to go up to the project root where backend\ is located
+            var appBaseDir = AppDomain.CurrentDomain.BaseDirectory;
+            var searchDir = new DirectoryInfo(appBaseDir);
+            
+            // Search up to 6 levels to find the project root (where backend folder is)
+            for (int i = 0; i < 6 && searchDir != null; i++)
+            {
+                backendPath = Path.Combine(searchDir.FullName, "backend");
+                if (Directory.Exists(backendPath))
+                {
+                    return backendPath;
+                }
+                
+                searchDir = searchDir.Parent;
+            }
+
+            return null;
         }
 
         public async Task<bool> InitializeAsync()
@@ -56,339 +96,326 @@ namespace ChatApp.Services
             if (_isInitialized)
                 return true;
 
-            return await Task.Run(() =>
+            try
             {
+                // First, try to connect to existing server
+                // If it works, reuse it (might be from previous run)
                 try
                 {
-                    // Find Python DLL
-                    var pythonDll = FindPythonDll();
-                    if (string.IsNullOrEmpty(pythonDll))
+                    using (var testClient = new HttpClient { Timeout = TimeSpan.FromSeconds(2) })
                     {
-                        throw new Exception("Python DLL not found. Please ensure Python 3.8 or later is installed and in your PATH.");
-                    }
-
-                    // Set Python DLL path
-                    Runtime.PythonDLL = pythonDll;
-
-                    // Initialize Python runtime
-                    if (!PythonEngine.IsInitialized)
-                    {
-                        PythonEngine.Initialize();
-                    }
-
-                    using (Py.GIL())
-                    {
-                        // Add backend directory to Python path
-                        dynamic sys = Py.Import("sys");
-                        if (!sys.path.Contains(_backendPath))
+                        testClient.BaseAddress = new Uri(BaseUrl);
+                        var testResponse = await testClient.GetAsync("/health");
+                        if (testResponse.IsSuccessStatusCode)
                         {
-                            sys.path.insert(0, _backendPath);
-                        }
-
-                        // Import the api module
-                        _apiModule = Py.Import("api");
-
-                        // Initialize the backend
-                        bool initResult = _apiModule.initialize();
-                        if (!initResult)
-                        {
-                            throw new Exception("Failed to initialize Python backend. Check your API key.");
-                        }
-
-                        _isInitialized = true;
-                        return true;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    throw new Exception($"Failed to initialize Python bridge: {ex.Message}", ex);
-                }
-            });
-        }
-
-        public async Task<string> SendMessageAsync(string message)
-        {
-            if (!_isInitialized || _apiModule == null)
-                throw new InvalidOperationException("Python bridge not initialized");
-
-            return await Task.Run(() =>
-            {
-                using (Py.GIL())
-                {
-                    try
-                    {
-                        var result = _apiModule.send_message(message);
-                        return result.ToString();
-                    }
-                    catch (PythonException ex)
-                    {
-                        throw new Exception($"Python error: {ex.Message}", ex);
-                    }
-                }
-            });
-        }
-
-        public async Task<bool> StartStreamingChatAsync(string message)
-        {
-            if (!_isInitialized || _apiModule == null)
-                throw new InvalidOperationException("Python bridge not initialized");
-
-            return await Task.Run(() =>
-            {
-                using (Py.GIL())
-                {
-                    try
-                    {
-                        var result = _apiModule.start_streaming_chat(message);
-                        return (bool)result;
-                    }
-                    catch (PythonException ex)
-                    {
-                        throw new Exception($"Python error: {ex.Message}", ex);
-                    }
-                }
-            });
-        }
-
-        public async Task<List<StreamChunk>> PollStreamingChunksAsync()
-        {
-            if (!_isInitialized || _apiModule == null)
-                return new List<StreamChunk>();
-
-            return await Task.Run(() =>
-            {
-                using (Py.GIL())
-                {
-                    try
-                    {
-                        var chunks = _apiModule.get_streaming_chunks();
-                        var result = new List<StreamChunk>();
-
-                        foreach (PyObject chunk in chunks)
-                        {
-                            var streamChunk = new StreamChunk();
-                            
-                            try
+                            System.Diagnostics.Debug.WriteLine("[PythonBridge] Existing server found, reusing it");
+                            // Server is already running, just initialize
+                            var existingInitResult = await CallHttpMethod<bool>("initialize", HttpMethod.Post, null);
+                            if (existingInitResult)
                             {
-                                dynamic chunkDict = chunk;
-                                streamChunk.Type = chunkDict["type"]?.ToString() ?? "";
-                                
-                                if (chunkDict.HasKey("text"))
-                                {
-                                    streamChunk.Text = chunkDict["text"]?.ToString() ?? "";
-                                }
-                                
-                                if (chunkDict.HasKey("block_type"))
-                                {
-                                    streamChunk.BlockType = chunkDict["block_type"]?.ToString() ?? "";
-                                }
-                                
-                                if (chunkDict.HasKey("message"))
-                                {
-                                    streamChunk.Message = chunkDict["message"]?.ToString() ?? "";
-                                }
-
-                                result.Add(streamChunk);
-                            }
-                            catch
-                            {
-                                // Skip invalid chunks
-                                continue;
-                            }
-                        }
-
-                        return result;
-                    }
-                    catch (PythonException ex)
-                    {
-                        throw new Exception($"Python error: {ex.Message}", ex);
-                    }
-                }
-            });
-        }
-
-        public async Task<bool> IsStreamingCompleteAsync()
-        {
-            if (!_isInitialized || _apiModule == null)
-                return true;
-
-            return await Task.Run(() =>
-            {
-                using (Py.GIL())
-                {
-                    try
-                    {
-                        var result = _apiModule.is_streaming_complete();
-                        return (bool)result;
-                    }
-                    catch (PythonException ex)
-                    {
-                        throw new Exception($"Python error: {ex.Message}", ex);
-                    }
-                }
-            });
-        }
-
-        public async Task<string> GetStreamingErrorAsync()
-        {
-            if (!_isInitialized || _apiModule == null)
-                return string.Empty;
-
-            return await Task.Run(() =>
-            {
-                using (Py.GIL())
-                {
-                    try
-                    {
-                        var result = _apiModule.get_streaming_error();
-                        return result?.ToString() ?? string.Empty;
-                    }
-                    catch (PythonException ex)
-                    {
-                        return $"Error getting streaming error: {ex.Message}";
-                    }
-                }
-            });
-        }
-
-        public async Task<bool> ClearHistoryAsync()
-        {
-            if (!_isInitialized || _apiModule == null)
-                return false;
-
-            return await Task.Run(() =>
-            {
-                using (Py.GIL())
-                {
-                    try
-                    {
-                        var result = _apiModule.clear_history();
-                        return (bool)result;
-                    }
-                    catch (PythonException ex)
-                    {
-                        throw new Exception($"Python error: {ex.Message}", ex);
-                    }
-                }
-            });
-        }
-
-        private string? FindPythonDll()
-        {
-            // First, check environment variable (highest priority)
-            var envDll = Environment.GetEnvironmentVariable("PYTHONNET_PYDLL");
-            if (!string.IsNullOrEmpty(envDll) && File.Exists(envDll))
-            {
-                return envDll;
-            }
-
-            // Strategy 1: Find Python executable and derive DLL name
-            var pythonExe = FindPythonExecutable();
-            if (!string.IsNullOrEmpty(pythonExe))
-            {
-                var pythonDir = Path.GetDirectoryName(pythonExe);
-                if (pythonDir != null)
-                {
-                    // Try python3.dll first (Python 3.11+ unified DLL)
-                    var python3Dll = Path.Combine(pythonDir, "python3.dll");
-                    if (File.Exists(python3Dll))
-                    {
-                        return python3Dll;
-                    }
-
-                    // Try to extract version from executable name (e.g., python3.14.exe -> python314.dll)
-                    var exeName = Path.GetFileNameWithoutExtension(pythonExe);
-                    var versionMatch = Regex.Match(exeName, @"python(\d)(\d+)");
-                    if (versionMatch.Success)
-                    {
-                        var major = versionMatch.Groups[1].Value;
-                        var minor = versionMatch.Groups[2].Value;
-                        var versionedDll = Path.Combine(pythonDir, $"python{major}{minor}.dll");
-                        if (File.Exists(versionedDll))
-                        {
-                            return versionedDll;
-                        }
-                    }
-
-                    // Fallback: try common version patterns
-                    for (int minor = 14; minor >= 8; minor--)
-                    {
-                        var dllPath = Path.Combine(pythonDir, $"python3{minor}.dll");
-                        if (File.Exists(dllPath))
-                        {
-                            return dllPath;
-                        }
-                    }
-                }
-            }
-
-            // Strategy 2: Search common installation directories for any Python version
-            var commonPaths = new[]
-            {
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                @"C:\Python",
-            };
-
-            foreach (var basePath in commonPaths)
-            {
-                if (string.IsNullOrEmpty(basePath) || !Directory.Exists(basePath))
-                    continue;
-
-                // Look in basePath\Python3XX directories
-                try
-                {
-                    var pythonDirs = Directory.GetDirectories(basePath, "Python*");
-                    foreach (var pythonDir in pythonDirs)
-                    {
-                        // Try python3.dll
-                        var python3Dll = Path.Combine(pythonDir, "python3.dll");
-                        if (File.Exists(python3Dll))
-                        {
-                            return python3Dll;
-                        }
-
-                        // Try versioned DLLs
-                        for (int minor = 14; minor >= 8; minor--)
-                        {
-                            var dllPath = Path.Combine(pythonDir, $"python3{minor}.dll");
-                            if (File.Exists(dllPath))
-                            {
-                                return dllPath;
+                                _isInitialized = true;
+                                return true;
                             }
                         }
                     }
                 }
                 catch
                 {
-                    // Ignore errors when searching directories
+                    // No existing server or it's not responding, continue to start a new one
+                    System.Diagnostics.Debug.WriteLine("[PythonBridge] No existing server found, starting new one");
                 }
-            }
 
-            // Strategy 3: Search in user's AppData\Local\Programs\Python
-            var userPythonPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Programs", "Python");
-            
-            if (Directory.Exists(userPythonPath))
+                // Start Python HTTP server
+                var serverScript = Path.Combine(_backendPath, "http_server.py");
+                if (!File.Exists(serverScript))
+                {
+                    throw new Exception($"Python HTTP server script not found at {serverScript}");
+                }
+
+                // Start Python HTTP server process (no stdin/stdout redirection needed)
+                var arguments = _pythonExePath.EndsWith("py.exe", StringComparison.OrdinalIgnoreCase) 
+                    ? $"-3 \"{serverScript}\"" 
+                    : $"\"{serverScript}\"";
+
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = _pythonExePath,
+                    Arguments = arguments,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = false, // Don't need stdout
+                    RedirectStandardError = true,   // Capture stderr for errors
+                    CreateNoWindow = true,
+                    WorkingDirectory = _backendPath
+                };
+
+                _pythonProcess = new Process { StartInfo = startInfo };
+                _pythonProcess.Start();
+                
+                System.Diagnostics.Debug.WriteLine($"[PythonBridge] Python HTTP server process started, PID: {_pythonProcess.Id}");
+
+                // Wait for server to be ready by polling /health endpoint
+                var serverReady = await WaitForServerReadyAsync();
+                if (!serverReady)
+                {
+                    if (_pythonProcess.HasExited)
+                    {
+                        var error = _pythonProcess.StandardError.ReadToEnd();
+                        throw new Exception($"Python HTTP server exited. Exit code: {_pythonProcess.ExitCode}. Error: {error}");
+                    }
+                    throw new Exception("Python HTTP server did not become ready within timeout period.");
+                }
+
+                System.Diagnostics.Debug.WriteLine("[PythonBridge] Server is ready, calling initialize endpoint...");
+
+                // Call initialize endpoint
+                var initResult = await CallHttpMethod<bool>("initialize", HttpMethod.Post, null);
+                
+                if (!initResult)
+                {
+                    throw new Exception("Failed to initialize Python backend. Check your API key in the .env file.");
+                }
+
+                _isInitialized = true;
+                System.Diagnostics.Debug.WriteLine("[PythonBridge] Initialization successful");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (_pythonProcess != null && !_pythonProcess.HasExited)
+                {
+                    _pythonProcess.Kill();
+                    _pythonProcess = null;
+                }
+                throw new Exception($"Failed to initialize Python bridge: {ex.Message}", ex);
+            }
+        }
+
+        private async Task<bool> WaitForServerReadyAsync()
+        {
+            var startTime = DateTime.UtcNow;
+            var timeout = TimeSpan.FromMilliseconds(ServerStartupTimeout);
+
+            while (DateTime.UtcNow - startTime < timeout)
             {
                 try
                 {
-                    var pythonDirs = Directory.GetDirectories(userPythonPath, "Python*");
-                    foreach (var pythonDir in pythonDirs)
+                    if (_pythonProcess == null || _pythonProcess.HasExited)
                     {
-                        var python3Dll = Path.Combine(pythonDir, "python3.dll");
-                        if (File.Exists(python3Dll))
-                        {
-                            return python3Dll;
-                        }
+                        return false;
+                    }
 
-                        for (int minor = 14; minor >= 8; minor--)
+                    var response = await _httpClient.GetAsync("/health");
+                    if (response.IsSuccessStatusCode)
+                    {
+                        System.Diagnostics.Debug.WriteLine("[PythonBridge] Server health check passed");
+                        return true;
+                    }
+                }
+                catch (HttpRequestException)
+                {
+                    // Server not ready yet, wait and retry
+                    await Task.Delay(200);
+                    continue;
+                }
+                catch (TaskCanceledException)
+                {
+                    // Timeout, wait and retry
+                    await Task.Delay(200);
+                    continue;
+                }
+            }
+
+            return false;
+        }
+
+        private async Task<T> CallHttpMethod<T>(string endpoint, HttpMethod method, Dictionary<string, object>? parameters)
+        {
+            try
+            {
+                HttpRequestMessage? request = null;
+                
+                if (method == HttpMethod.Post)
+                {
+                    var jsonContent = parameters != null 
+                        ? JsonSerializer.Serialize(parameters)
+                        : "{}";
+                    
+                    request = new HttpRequestMessage(HttpMethod.Post, $"/{endpoint}")
+                    {
+                        Content = new StringContent(jsonContent, Encoding.UTF8, "application/json")
+                    };
+                    
+                    System.Diagnostics.Debug.WriteLine($"[PythonBridge] POST /{endpoint}: {jsonContent}");
+                }
+                else
+                {
+                    request = new HttpRequestMessage(HttpMethod.Get, $"/{endpoint}");
+                    System.Diagnostics.Debug.WriteLine($"[PythonBridge] GET /{endpoint}");
+                }
+
+                var response = await _httpClient.SendAsync(request);
+                var responseContent = await response.Content.ReadAsStringAsync();
+                
+                System.Diagnostics.Debug.WriteLine($"[PythonBridge] Response ({response.StatusCode}): {responseContent}");
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    // Try to parse error message
+                    try
+                    {
+                        var errorDoc = JsonDocument.Parse(responseContent);
+                        if (errorDoc.RootElement.TryGetProperty("error", out var errorElement))
                         {
-                            var dllPath = Path.Combine(pythonDir, $"python3{minor}.dll");
-                            if (File.Exists(dllPath))
+                            var errorMsg = errorElement.GetString() ?? "Unknown error";
+                            throw new Exception($"HTTP {response.StatusCode}: {errorMsg}");
+                        }
+                    }
+                    catch
+                    {
+                        // If we can't parse error, use status code
+                    }
+                    
+                    throw new Exception($"HTTP request failed with status {response.StatusCode}: {responseContent}");
+                }
+
+                // Parse response JSON
+                using (var doc = JsonDocument.Parse(responseContent))
+                {
+                    var root = doc.RootElement;
+                    
+                    if (root.TryGetProperty("result", out var resultElement))
+                    {
+                        // Convert result to T
+                        if (typeof(T) == typeof(bool))
+                        {
+                            return (T)(object)resultElement.GetBoolean();
+                        }
+                        else if (typeof(T) == typeof(string))
+                        {
+                            return (T)(object)(resultElement.GetString() ?? string.Empty);
+                        }
+                        else if (typeof(T) == typeof(List<StreamChunk>))
+                        {
+                            var chunks = new List<StreamChunk>();
+                            if (resultElement.ValueKind == JsonValueKind.Array)
                             {
-                                return dllPath;
+                                foreach (var chunkElement in resultElement.EnumerateArray())
+                                {
+                                    var chunk = new StreamChunk();
+                                    
+                                    if (chunkElement.TryGetProperty("type", out var typeElement))
+                                        chunk.Type = typeElement.GetString() ?? "";
+                                    
+                                    if (chunkElement.TryGetProperty("text", out var textElement))
+                                        chunk.Text = textElement.GetString() ?? "";
+                                    
+                                    if (chunkElement.TryGetProperty("block_type", out var blockTypeElement))
+                                        chunk.BlockType = blockTypeElement.GetString() ?? "";
+                                    
+                                    if (chunkElement.TryGetProperty("message", out var messageElement))
+                                        chunk.Message = messageElement.GetString() ?? "";
+                                    
+                                    chunks.Add(chunk);
+                                }
+                            }
+                            return (T)(object)chunks;
+                        }
+                        
+                        throw new NotSupportedException($"Type {typeof(T)} is not supported");
+                    }
+                    else if (root.TryGetProperty("error", out var errorElement))
+                    {
+                        var errorMsg = errorElement.GetString() ?? "Unknown error";
+                        throw new Exception($"Python error: {errorMsg}");
+                    }
+                    else
+                    {
+                        throw new Exception("Invalid response format: missing 'result' or 'error'");
+                    }
+                }
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new Exception($"HTTP request failed: {ex.Message}", ex);
+            }
+            catch (TaskCanceledException ex)
+            {
+                throw new Exception($"HTTP request timed out: {ex.Message}", ex);
+            }
+        }
+
+        public async Task<bool> StartStreamingChatAsync(string message)
+        {
+            if (!_isInitialized)
+                throw new InvalidOperationException("Python bridge not initialized");
+
+            var parameters = new Dictionary<string, object> { ["message"] = message };
+            return await CallHttpMethod<bool>("start_streaming_chat", HttpMethod.Post, parameters);
+        }
+
+        public async Task<List<StreamChunk>> PollStreamingChunksAsync()
+        {
+            if (!_isInitialized)
+                return new List<StreamChunk>();
+
+            return await CallHttpMethod<List<StreamChunk>>("poll_streaming_chunks", HttpMethod.Get, null);
+        }
+
+        public async Task<bool> IsStreamingCompleteAsync()
+        {
+            if (!_isInitialized)
+                return true;
+
+            return await CallHttpMethod<bool>("is_streaming_complete", HttpMethod.Get, null);
+        }
+
+        public async Task<string> GetStreamingErrorAsync()
+        {
+            if (!_isInitialized)
+                return string.Empty;
+
+            return await CallHttpMethod<string>("get_streaming_error", HttpMethod.Get, null);
+        }
+
+        public async Task<bool> ClearHistoryAsync()
+        {
+            if (!_isInitialized)
+                return false;
+
+            return await CallHttpMethod<bool>("clear_history", HttpMethod.Post, null);
+        }
+
+        private string? FindPythonExecutable()
+        {
+            // Strategy 1: Check common installation directories directly (bypassing PATH to avoid Store aliases)
+            var commonPaths = new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Python"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Python"),
+                @"C:\Python",
+                !string.IsNullOrEmpty(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)) 
+                    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Python") 
+                    : null
+            }.Where(p => p != null).ToArray();
+
+            foreach (var basePath in commonPaths)
+            {
+                if (string.IsNullOrEmpty(basePath) || !Directory.Exists(basePath))
+                    continue;
+
+                try
+                {
+                    // Look for Python directories (Python312, Python313, etc.)
+                    var pythonDirs = Directory.GetDirectories(basePath, "Python*");
+                    foreach (var pythonDir in pythonDirs.OrderByDescending(d => d))
+                    {
+                        var pythonExe = Path.Combine(pythonDir, "python.exe");
+                        if (File.Exists(pythonExe))
+                        {
+                            // Verify it's not a Store alias (aliases are typically in WindowsApps)
+                            if (!pythonExe.Contains("WindowsApps"))
+                            {
+                                return pythonExe;
                             }
                         }
                     }
@@ -399,20 +426,38 @@ namespace ChatApp.Services
                 }
             }
 
-            return null;
-        }
-
-        private string? FindPythonExecutable()
-        {
-            // Try python3.exe first (works on most systems)
-            var executables = new[] { "python3.exe", "python.exe" };
-            var paths = Environment.GetEnvironmentVariable("PATH")?.Split(Path.PathSeparator) ?? Array.Empty<string>();
-
-            foreach (var exeName in executables)
+            // Strategy 2: Try py launcher (Python Launcher for Windows)
+            var pyPaths = new[] { "py.exe", "py" };
+            var systemPaths = Environment.GetEnvironmentVariable("PATH")?.Split(Path.PathSeparator) ?? Array.Empty<string>();
+            
+            foreach (var pyName in pyPaths)
             {
-                foreach (var path in paths)
+                foreach (var path in systemPaths)
                 {
                     if (string.IsNullOrEmpty(path))
+                        continue;
+
+                    var pyPath = Path.Combine(path, pyName);
+                    if (File.Exists(pyPath) && !pyPath.Contains("WindowsApps"))
+                    {
+                        // py.exe launcher works with -3 flag for Python 3
+                        return pyPath;
+                    }
+                }
+            }
+
+            // Strategy 3: Search PATH, but skip Windows Store aliases
+            var executables = new[] { "python3.exe", "python.exe" };
+            
+            foreach (var exeName in executables)
+            {
+                foreach (var path in systemPaths)
+                {
+                    if (string.IsNullOrEmpty(path))
+                        continue;
+
+                    // Skip Windows Store aliases directory
+                    if (path.Contains("WindowsApps"))
                         continue;
 
                     var fullPath = Path.Combine(path, exeName);
@@ -423,16 +468,24 @@ namespace ChatApp.Services
                 }
             }
 
-            // Try to find via Windows registry (Python Launcher)
+            // Strategy 4: Try Windows registry (Python Launcher registry entries)
             try
             {
-                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Python\PythonCore"))
+                // Check both CurrentUser and LocalMachine
+                var registryRoots = new[]
                 {
-                    if (key != null)
+                    Registry.CurrentUser.OpenSubKey(@"Software\Python\PythonCore"),
+                    Registry.LocalMachine.OpenSubKey(@"Software\Python\PythonCore")
+                };
+
+                foreach (var key in registryRoots)
+                {
+                    if (key == null)
+                        continue;
+
+                    try
                     {
-                        var subKeys = key.GetSubKeyNames();
-                        // Get the latest version
-                        var versions = subKeys
+                        var versions = key.GetSubKeyNames()
                             .Where(k => Regex.IsMatch(k, @"^\d+\.\d+$"))
                             .OrderByDescending(v => Version.Parse(v))
                             .ToList();
@@ -445,10 +498,30 @@ namespace ChatApp.Services
                                 var installPath = installPathKey.GetValue("ExecutablePath")?.ToString();
                                 if (!string.IsNullOrEmpty(installPath) && File.Exists(installPath))
                                 {
-                                    return installPath;
+                                    // Skip Store aliases
+                                    if (!installPath.Contains("WindowsApps"))
+                                    {
+                                        return installPath;
+                                    }
+                                }
+
+                                // Also try InstallPath (folder path)
+                                var installFolder = installPath ?? installPathKey.GetValue("")?.ToString();
+                                
+                                if (!string.IsNullOrEmpty(installFolder))
+                                {
+                                    var pythonExe = Path.Combine(installFolder, "python.exe");
+                                    if (File.Exists(pythonExe) && !pythonExe.Contains("WindowsApps"))
+                                    {
+                                        return pythonExe;
+                                    }
                                 }
                             }
                         }
+                    }
+                    finally
+                    {
+                        key?.Dispose();
                     }
                 }
             }
@@ -460,14 +533,76 @@ namespace ChatApp.Services
             return null;
         }
 
+        private bool ValidatePythonExecutable(string pythonExe)
+        {
+            try
+            {
+                // Test if Python executable actually works (not a Store alias)
+                // Store aliases fail immediately with a specific error message
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = pythonExe,
+                    Arguments = "--version",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+
+                using (var process = Process.Start(startInfo))
+                {
+                    if (process == null)
+                        return false;
+
+                    process.WaitForExit(2000); // Wait up to 2 seconds
+                    
+                    if (process.HasExited)
+                    {
+                        var error = process.StandardError.ReadToEnd();
+                        var output = process.StandardOutput.ReadToEnd();
+                        
+                        // Store aliases produce this specific error message
+                        if (error.Contains("Microsoft Store") || error.Contains("App execution aliases"))
+                        {
+                            return false;
+                        }
+                        
+                        // Valid Python should exit with code 0 and produce version output
+                        // Or at least not produce Store error messages
+                        return process.ExitCode == 0 || !string.IsNullOrEmpty(output);
+                    }
+                    else
+                    {
+                        // Still running after 2 seconds, kill it and assume it's valid
+                        process.Kill();
+                        process.WaitForExit(500);
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // If we can't validate, assume it's invalid to be safe
+                return false;
+            }
+        }
+
         public void Shutdown()
         {
-            if (PythonEngine.IsInitialized)
+            if (_pythonProcess != null && !_pythonProcess.HasExited)
             {
-                PythonEngine.Shutdown();
-                _isInitialized = false;
-                _apiModule = null;
+                _pythonProcess.Kill();
+                _pythonProcess.WaitForExit(1000);
+                _pythonProcess = null;
             }
+            _isInitialized = false;
+        }
+
+        public void Dispose()
+        {
+            Shutdown();
+            _pythonProcess?.Dispose();
+            _httpClient?.Dispose();
         }
     }
 }
