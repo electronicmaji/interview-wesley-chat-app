@@ -11,6 +11,7 @@ from api import (
     get_streaming_chunks,
     is_streaming_complete,
     get_streaming_error,
+    get_initialization_error,
     clear_history
 )
 
@@ -51,10 +52,14 @@ def handle_initialize():
     try:
         result = initialize()
         if not result:
-            # Provide more helpful error message
-            return jsonify({
-                "error": "Failed to initialize. Check that ANTHROPIC_API_KEY is set in .env file in the backend directory."
-            }), 400
+            # Get detailed error message from api.py if available
+            detailed_error = get_initialization_error()
+            if detailed_error:
+                error_message = detailed_error
+            else:
+                # Fallback to generic message if no detailed error available
+                error_message = "Failed to initialize. Check that ANTHROPIC_API_KEY is set in .env file in the backend directory."
+            return jsonify({"error": error_message}), 400
         return jsonify({"result": result})
     except Exception as e:
         return jsonify({"error": str(e)}), 500

@@ -35,6 +35,23 @@ namespace ChatApp.Pages
             _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
             
             Loaded += ChatPage_Loaded;
+            Unloaded += ChatPage_Unloaded;
+        }
+
+        private void ChatPage_Unloaded(object sender, RoutedEventArgs e)
+        {
+            // Dispose PythonBridge when page is unloaded (window closing)
+            // This ensures the background Python process is killed
+            Cleanup();
+        }
+
+        /// <summary>
+        /// Clean up resources (dispose PythonBridge).
+        /// Called when page unloads or window closes.
+        /// </summary>
+        public void Cleanup()
+        {
+            _pythonBridge?.Dispose();
         }
 
         private async void ChatPage_Loaded(object sender, RoutedEventArgs e)
@@ -297,7 +314,8 @@ namespace ChatApp.Pages
             }
             else
             {
-                border.Background = new SolidColorBrush(Color.FromArgb(255, 59, 59, 59)); // Dark gray
+                // AI assistant messages - use darker gray for better contrast in both light and dark modes
+                border.Background = new SolidColorBrush(Color.FromArgb(255, 45, 45, 45)); // Darker gray for better contrast
             }
 
             var stackPanel = new StackPanel();
@@ -336,6 +354,30 @@ namespace ChatApp.Pages
                     TextWrapping = TextWrapping.Wrap,
                     IsTextSelectionEnabled = true
                 };
+                
+                // Apply custom style if available (forces white foreground)
+                try
+                {
+                    var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
+                    if (style != null)
+                    {
+                        markdownText.Style = style;
+                    }
+                }
+                catch
+                {
+                    // Style not found - continue with explicit Foreground setting
+                }
+                
+                // Re-apply foreground after control is loaded to ensure it overrides any theme defaults
+                markdownText.Loaded += (s, e) =>
+                {
+                    if (s is MarkdownTextBlock mtb)
+                    {
+                        mtb.Foreground = new SolidColorBrush(Colors.White);
+                    }
+                };
+                
                 stackPanel.Children.Add(markdownText);
             }
             else
@@ -399,10 +441,27 @@ namespace ChatApp.Pages
                     if (lastChild is MarkdownTextBlock markdownText)
                     {
                         markdownText.Text = message.Content;
+                        // Ensure foreground remains white for readability on dark background
+                        // Re-apply style and foreground to override any theme defaults
+                        try
+                        {
+                            var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
+                            if (style != null)
+                            {
+                                markdownText.Style = style;
+                            }
+                        }
+                        catch
+                        {
+                            // Style not found - continue with explicit Foreground setting
+                        }
+                        markdownText.Foreground = new SolidColorBrush(Colors.White);
                     }
                     else if (lastChild is TextBlock contentText)
                     {
                         contentText.Text = message.Content;
+                        // Ensure foreground remains white for readability on dark background
+                        contentText.Foreground = new SolidColorBrush(Colors.White);
                     }
                 }
             }

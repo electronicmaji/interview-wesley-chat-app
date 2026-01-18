@@ -142,6 +142,46 @@ This script will:
 
 The installer will be created at `installer/output/ChatAppSetup.exe`
 
+### Embedding API Key (Production Build)
+
+**For production builds, the API key should be embedded directly in the executable** to avoid requiring a `.env` file on end-user machines.
+
+#### Production Build (Recommended)
+
+```powershell
+# Set the API key environment variable
+$env:ANTHROPIC_API_KEY = "sk-ant-your-api-key-here"
+
+# Build the installer (key will be embedded in chat_backend.exe)
+.\installer\build_installer.ps1
+```
+
+The API key is embedded in `chat_backend.exe` during the build process. **The installed app will work immediately without any additional configuration.**
+
+#### Development Build (Optional)
+
+For testing builds where you want to use a `.env` file instead:
+
+```powershell
+# Build without embedded key
+.\installer\build_installer.ps1
+
+# Ensure .env file exists in backend/ directory
+# The installer will automatically include it if present
+# Location after install: {app}\backend\.env
+```
+
+**Warning**: Including `.env` files in production installers is **not recommended** for security reasons. Use embedded keys for production.
+
+#### Build Validation
+
+The build script will:
+- **Warn** if no API key is embedded and no `.env` file is found
+- **Warn** if `.env` file will be included in the installer (security notice)
+- Display clear messages about which mode is being used
+
+If you build without embedding the key and without a `.env` file, **the installed app will fail to initialize** with a clear error message explaining how to fix it.
+
 ### Manual Build Steps
 
 1. **Build Python backend**:

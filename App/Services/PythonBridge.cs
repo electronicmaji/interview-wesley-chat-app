@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -24,7 +25,9 @@ namespace ChatApp.Services
         private Process? _pythonProcess = null;
         private readonly HttpClient _httpClient;
         private readonly string _backendPath;
-        private readonly string _pythonExePath;
+        private readonly string? _bundledExecutablePath;  // Path to chat_backend.exe if bundled
+        private readonly string? _pythonExePath;          // Path to python.exe if using Python script
+        private readonly bool _useBundledExecutable;      // True if using bundled executable
         private readonly string _authToken;
         private const string BaseUrl = "http://localhost:8765";
         private const int ServerStartupTimeout = 10000; // 10 seconds
@@ -34,13 +37,28 @@ namespace ChatApp.Services
             // Find backend directory - it should be at the project root (same level as App directory)
             _backendPath = FindBackendDirectory() ?? throw new Exception("Backend directory not found. Please ensure the 'backend' folder exists at the project root.");
 
-            // Find Python executable - validate it actually works
-            _pythonExePath = FindPythonExecutable() ?? throw new Exception("Python executable not found. Please ensure Python 3.8 or later is installed. Install from https://www.python.org/downloads/ (not the Microsoft Store).");
+            // Try to find bundled executable first (for installed version)
+            _bundledExecutablePath = FindBundledBackendExecutable();
             
-            // Verify the Python executable actually works (not a Store alias)
-            if (!ValidatePythonExecutable(_pythonExePath))
+            if (_bundledExecutablePath != null && File.Exists(_bundledExecutablePath))
             {
-                throw new Exception($"Found Python at '{_pythonExePath}' but it appears to be a Windows Store alias (non-functional). Please install Python from https://www.python.org/downloads/ or disable Store aliases in Settings > Apps > Advanced app settings > App execution aliases.");
+                // Use bundled executable (installed version)
+                _useBundledExecutable = true;
+                _pythonExePath = null;
+                System.Diagnostics.Debug.WriteLine($"[PythonBridge] Using bundled executable: {_bundledExecutablePath}");
+            }
+            else
+            {
+                // Fall back to Python script (development mode)
+                _useBundledExecutable = false;
+                _pythonExePath = FindPythonExecutable() ?? throw new Exception("Python executable not found. Please ensure Python 3.8 or later is installed. Install from https://www.python.org/downloads/ (not the Microsoft Store).");
+                
+                // Verify the Python executable actually works (not a Store alias)
+                if (!ValidatePythonExecutable(_pythonExePath))
+                {
+                    throw new Exception($"Found Python at '{_pythonExePath}' but it appears to be a Windows Store alias (non-functional). Please install Python from https://www.python.org/downloads/ or disable Store aliases in Settings > Apps > Advanced app settings > App execution aliases.");
+                }
+                System.Diagnostics.Debug.WriteLine($"[PythonBridge] Using Python script with: {_pythonExePath}");
             }
 
             // Generate a cryptographically secure random token (32 bytes = 256 bits, base64 encoded)
@@ -64,6 +82,53 @@ namespace ChatApp.Services
                 // Convert to base64 string for easy transport
                 return Convert.ToBase64String(tokenBytes);
             }
+        }
+
+        private string? FindBundledBackendExecutable()
+        {
+            // Strategy 1: Check in {app}\backend\chat_backend.exe (installed location)
+            // AppContext.BaseDirectory is the directory where the executable is running from
+            var appBaseDir = AppContext.BaseDirectory ?? AppDomain.CurrentDomain.BaseDirectory;
+            var bundledPath = Path.Combine(appBaseDir, "backend", "chat_backend.exe");
+            if (File.Exists(bundledPath))
+            {
+                return bundledPath;
+            }
+
+            // Strategy 2: Check relative to assembly location (for installed apps)
+            try
+            {
+                var assemblyLocation = Assembly.GetExecutingAssembly().Location;
+                if (!string.IsNullOrEmpty(assemblyLocation))
+                {
+                    var assemblyDir = Path.GetDirectoryName(assemblyLocation);
+                    if (!string.IsNullOrEmpty(assemblyDir))
+                    {
+                        bundledPath = Path.Combine(assemblyDir, "backend", "chat_backend.exe");
+                        if (File.Exists(bundledPath))
+                        {
+                            return bundledPath;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore errors getting assembly location
+            }
+
+            // Strategy 3: Check in backend directory relative to app (development build test)
+            var backendPath = FindBackendDirectory();
+            if (backendPath != null)
+            {
+                var distPath = Path.Combine(backendPath, "dist", "chat_backend.exe");
+                if (File.Exists(distPath))
+                {
+                    return distPath;
+                }
+            }
+
+            return null;
         }
 
         private string? FindBackendDirectory()
@@ -204,28 +269,55 @@ namespace ChatApp.Services
                 // Kill any existing servers on port 8765 to prevent port conflicts and token mismatches
                 KillExistingServersOnPort(8765);
 
-                // Start Python HTTP server
-                var serverScript = Path.Combine(_backendPath, "http_server.py");
-                if (!File.Exists(serverScript))
+                ProcessStartInfo startInfo;
+                
+                if (_useBundledExecutable && _bundledExecutablePath != null)
                 {
-                    throw new Exception($"Python HTTP server script not found at {serverScript}");
+                    // Use bundled executable (installed version)
+                    if (!File.Exists(_bundledExecutablePath))
+                    {
+                        throw new Exception($"Bundled backend executable not found at {_bundledExecutablePath}");
+                    }
+
+                    // Get the directory containing the bundled executable for working directory
+                    var bundledDir = Path.GetDirectoryName(_bundledExecutablePath);
+                    
+                    startInfo = new ProcessStartInfo
+                    {
+                        FileName = _bundledExecutablePath,
+                        Arguments = "", // No arguments needed for bundled executable
+                        UseShellExecute = false,
+                        RedirectStandardOutput = false, // Don't need stdout
+                        RedirectStandardError = true,   // Capture stderr for errors
+                        CreateNoWindow = true,
+                        WorkingDirectory = bundledDir ?? _backendPath // Use backend directory if bundledDir is null
+                    };
                 }
-
-                // Start Python HTTP server process (no stdin/stdout redirection needed)
-                var arguments = _pythonExePath.EndsWith("py.exe", StringComparison.OrdinalIgnoreCase) 
-                    ? $"-3 \"{serverScript}\"" 
-                    : $"\"{serverScript}\"";
-
-                var startInfo = new ProcessStartInfo
+                else
                 {
-                    FileName = _pythonExePath,
-                    Arguments = arguments,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = false, // Don't need stdout
-                    RedirectStandardError = true,   // Capture stderr for errors
-                    CreateNoWindow = true,
-                    WorkingDirectory = _backendPath
-                };
+                    // Use Python script (development mode)
+                    var serverScript = Path.Combine(_backendPath, "http_server.py");
+                    if (!File.Exists(serverScript))
+                    {
+                        throw new Exception($"Python HTTP server script not found at {serverScript}");
+                    }
+
+                    // Start Python HTTP server process (no stdin/stdout redirection needed)
+                    var arguments = _pythonExePath!.EndsWith("py.exe", StringComparison.OrdinalIgnoreCase) 
+                        ? $"-3 \"{serverScript}\"" 
+                        : $"\"{serverScript}\"";
+
+                    startInfo = new ProcessStartInfo
+                    {
+                        FileName = _pythonExePath,
+                        Arguments = arguments,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = false, // Don't need stdout
+                        RedirectStandardError = true,   // Capture stderr for errors
+                        CreateNoWindow = true,
+                        WorkingDirectory = _backendPath
+                    };
+                }
 
                 // Pass authentication token to Python process via environment variable
                 startInfo.EnvironmentVariables["CHAT_APP_AUTH_TOKEN"] = _authToken;

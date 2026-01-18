@@ -9,20 +9,20 @@ namespace ChatApp.Controls
             this.InitializeComponent();
         }
 
-        public string ThinkingText
+        public string Text
         {
-            get => ThinkingTextBlock.Text;
-            set => ThinkingTextBlock.Text = value;
+            get => ThinkingText.Text;
+            set => ThinkingText.Text = value;
         }
 
         public void AppendText(string text)
         {
-            ThinkingTextBlock.Text += text;
+            ThinkingText.Text += text;
         }
 
         public void Clear()
         {
-            ThinkingTextBlock.Text = "";
+            ThinkingText.Text = "";
         }
     }
 }

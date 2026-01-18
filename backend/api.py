@@ -8,6 +8,12 @@ from anthropic import Anthropic, APIError, RateLimitError, AuthenticationError
 from dotenv import load_dotenv
 import os
 
+# Try to import config module for embedded API key
+try:
+    import config
+except ImportError:
+    config = None
+
 # Initialize
 load_dotenv()
 client = None
@@ -19,45 +25,152 @@ streaming_error = None
 conversation_history = []
 streaming_lock = threading.Lock()
 
+# Initialization error state
+initialization_error = None
+
 def initialize() -> bool:
     """Initialize the backend. Call once at startup."""
-    global conversation_history, client
+    global conversation_history, client, initialization_error
+    
+    # Clear any previous initialization error
+    initialization_error = None
     
     try:
-        # Load environment variables
-        # Try loading from backend directory first, then parent directories
+        # Try to get API key from embedded config first (for bundled executable)
+        api_key = None
+        if config:
+            api_key = getattr(config, 'EMBEDDED_API_KEY', None)
+            if api_key:
+                print("Using embedded API key from config module")
+        
+        # Track diagnostic information for error messages
+        embedded_key_status = "not checked"
+        env_paths_checked = []
+        env_loaded_from = None
+        
+        # Import modules needed for .env file resolution (used in both .env loading and error messages)
         import pathlib
-        backend_dir = pathlib.Path(__file__).parent
-        env_path = backend_dir / ".env"
+        import sys
         
-        # Try backend/.env first, then search parent directories
-        if env_path.exists():
-            load_dotenv(dotenv_path=env_path)
-        else:
-            # Try project root .env
-            root_env = backend_dir.parent / ".env"
-            if root_env.exists():
-                load_dotenv(dotenv_path=root_env)
-            else:
-                # Fall back to default behavior (searches current dir and parents)
-                load_dotenv()
-        
-        # Initialize Anthropic client
-        api_key = os.getenv("ANTHROPIC_API_KEY")
+        # If no embedded key, try loading from .env file (for development)
         if not api_key:
-            print("ERROR: ANTHROPIC_API_KEY not found in environment variables.")
-            print(f"Please create a .env file in the backend directory ({backend_dir}) or project root.")
-            print("The .env file should contain: ANTHROPIC_API_KEY=sk-ant-your-key-here")
+            
+            # Check embedded key status
+            if config:
+                embedded_key_value = getattr(config, 'EMBEDDED_API_KEY', None)
+                if embedded_key_value is None:
+                    embedded_key_status = "found but is None"
+                else:
+                    embedded_key_status = "found but empty/invalid"
+            else:
+                embedded_key_status = "config module not available"
+            
+            # Determine base path for .env file lookup
+            if getattr(sys, 'frozen', False):
+                # Running in a PyInstaller bundle
+                if hasattr(sys, '_MEIPASS'):
+                    # --onefile mode: .env should be next to the executable or in app root
+                    # Installer puts chat_backend.exe in {app}\backend\chat_backend.exe
+                    # and .env file in {app}\backend\.env
+                    exe_dir = pathlib.Path(sys.executable).parent
+                    app_root = exe_dir.parent  # Go up one level from backend to app root
+                    env_paths_to_try = [
+                        exe_dir / ".env",          # {app}\backend\.env (where installer puts it)
+                        app_root / ".env"          # {app}\.env (app root fallback)
+                    ]
+                else:
+                    # Regular bundle: use bundle directory
+                    bundle_dir = pathlib.Path(sys.executable).parent
+                    bundle_root = bundle_dir.parent  # App root
+                    env_paths_to_try = [
+                        bundle_dir / ".env",       # Next to executable
+                        bundle_root / ".env"       # App root
+                    ]
+            else:
+                # Running as a script (development mode)
+                backend_dir = pathlib.Path(__file__).parent
+                env_paths_to_try = [
+                    backend_dir / ".env",
+                    backend_dir.parent / ".env"
+                ]
+            
+            # Store paths checked for error message
+            env_paths_checked = [str(p) for p in env_paths_to_try]
+            
+            # Try each path
+            env_loaded = False
+            for env_path in env_paths_to_try:
+                if env_path.exists():
+                    load_dotenv(dotenv_path=env_path)
+                    env_loaded = True
+                    env_loaded_from = str(env_path)
+                    break
+            
+            # Fall back to default behavior if no .env found
+            if not env_loaded:
+                load_dotenv()
+            
+            # Try to get API key from environment (loaded from .env)
+            api_key = os.getenv("ANTHROPIC_API_KEY")
+            if api_key:
+                print("Using API key from .env file")
+        
+        # Last resort: check environment variable directly (not from .env file)
+        if not api_key:
+            api_key = os.getenv("ANTHROPIC_API_KEY")
+        
+        if not api_key:
+            # Build detailed error message with diagnostic information
+            error_lines = []
+            error_lines.append("="*70)
+            error_lines.append("ERROR: ANTHROPIC_API_KEY not found.")
+            error_lines.append("="*70)
+            error_lines.append("\nDiagnostic Information:")
+            error_lines.append(f"  - Embedded key status: {embedded_key_status}")
+            if env_paths_checked:
+                error_lines.append(f"  - .env file paths checked:")
+                for path in env_paths_checked:
+                    exists = "✓" if pathlib.Path(path).exists() else "✗"
+                    error_lines.append(f"    {exists} {path}")
+            else:
+                error_lines.append("  - .env file paths: (not checked - embedded key found)")
+            error_lines.append(f"  - Environment variable ANTHROPIC_API_KEY: {'set' if os.getenv('ANTHROPIC_API_KEY') else 'not set'}")
+            
+            error_lines.append("\nHow to Fix:")
+            error_lines.append("  1. Rebuild with embedded key: Set ANTHROPIC_API_KEY environment variable before building")
+            error_lines.append("     PowerShell: $env:ANTHROPIC_API_KEY = 'sk-ant-your-key-here'")
+            error_lines.append("     Then run: .\\installer\\build_installer.ps1")
+            error_lines.append("  2. Provide .env file: Place a .env file in one of these locations:")
+            if env_paths_checked:
+                for path in env_paths_checked:
+                    error_lines.append(f"     - {path}")
+            error_lines.append("     Contents: ANTHROPIC_API_KEY=sk-ant-your-key-here")
+            error_lines.append("  3. Set environment variable: Set ANTHROPIC_API_KEY on your system")
+            error_lines.append("="*70)
+            
+            # Store the detailed error message
+            detailed_error = "\n".join(error_lines)
+            initialization_error = detailed_error
+            
+            # Also print to stderr for logging
+            print(detailed_error)
             return False
         
         client = Anthropic(api_key=api_key)
         conversation_history = []
         return True
     except Exception as e:
-        print(f"Initialization error: {e}")
+        error_msg = f"Initialization error: {e}"
+        initialization_error = error_msg
+        print(error_msg)
         import traceback
         traceback.print_exc()
         return False
+
+def get_initialization_error() -> str:
+    """Get the detailed initialization error message, if any."""
+    global initialization_error
+    return initialization_error or ""
 
 def send_message(user_message: str) -> str:
     """Non-streaming message - for testing only."""

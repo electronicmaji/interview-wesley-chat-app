@@ -21,7 +21,21 @@ namespace ChatApp
             // Set window icon
             SetWindowIcon();
             
+            // Handle window closing to ensure cleanup
+            this.AppWindow.Closing += MainWindow_Closing;
+            
             ContentFrame.Navigate(typeof(ChatPage));
+        }
+
+        private void MainWindow_Closing(Microsoft.UI.Windowing.AppWindow sender, Microsoft.UI.Windowing.AppWindowClosingEventArgs args)
+        {
+            // Ensure PythonBridge is disposed when window closes
+            // This kills the background Python process
+            if (ContentFrame.Content is ChatPage chatPage)
+            {
+                // Call cleanup to dispose PythonBridge and kill backend process
+                chatPage.Cleanup();
+            }
         }
         
         private void SetWindowIcon()
