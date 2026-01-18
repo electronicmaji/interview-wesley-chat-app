@@ -1,3 +1,312 @@
+# AI Chat Assistant - ChatGPT Clone
+
+A Windows desktop chat application built with WinUI 3 and Python, featuring real-time streaming responses and extended thinking visualization from Anthropic's Claude API.
+
+## Features
+
+- **Modern WinUI 3 Interface**: Clean, ChatGPT-like UI with CommunityToolkit enhancements
+- **Real-time Streaming**: See AI responses appear character-by-character as they're generated
+- **Extended Thinking Display**: Visualize Claude's reasoning process before the final response
+- **Markdown Rendering**: Formatted responses with code syntax highlighting
+- **Windows Installer**: Single-click installation with Inno Setup
+- **Protected Backend**: Python code compiled to executable for distribution
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Windows 10/11** (64-bit)
+- **.NET 8 Runtime** ([Download](https://dotnet.microsoft.com/download))
+- **Python 3.12** ([Download](https://www.python.org/downloads/))
+- **Visual Studio 2022** with Windows App SDK workload (for development)
+
+### Setup Instructions
+
+1. **Clone the repository**
+   ```bash
+   git clone <repository-url>
+   cd interview-wesley-chat-app
+   ```
+
+2. **Set up Python backend**
+   ```bash
+   cd backend
+   pip install -r requirements.txt
+   ```
+
+3. **Configure API key**
+   Create a `.env` file in the project root:
+   ```
+   ANTHROPIC_API_KEY=sk-ant-your-api-key-here
+   ```
+
+4. **Build and run**
+   - Open `App/ChatApp.sln` in Visual Studio 2022
+   - Set `App` as the startup project
+   - Build and run (F5)
+
+### Running from Source
+
+The application requires:
+- Python 3.12 installed and in PATH
+- `.env` file with valid Anthropic API key
+- .NET 8 SDK installed
+
+---
+
+## Documentation
+
+This project includes comprehensive documentation:
+
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** - System architecture, design decisions, and component interactions
+- **[DEVELOPMENT.md](DEVELOPMENT.md)** - Step-by-step development process from setup to beta 1.0
+- **[PROJECT_MAP.md](PROJECT_MAP.md)** - Complete project structure and file descriptions
+
+## Architecture
+
+### Overview
+
+The application uses a hybrid architecture combining WinUI 3 frontend with Python backend, communicating via HTTP REST API:
+
+```
+┌─────────────────────────────────────┐
+│     WinUI 3 Frontend (C#/.NET)     │
+│  - ChatPage.xaml (UI)               │
+│  - PythonBridge.cs (HTTP Client)    │
+└──────────────┬──────────────────────┘
+               │ HTTP REST API
+┌──────────────▼──────────────────────┐
+│      Python Backend (Flask)          │
+│  - http_server.py (REST endpoints)   │
+│  - api.py (Anthropic API)            │
+│  - Queue-based streaming             │
+└──────────────┬──────────────────────┘
+               │ HTTP/Streaming
+┌──────────────▼──────────────────────┐
+│    Anthropic Claude API             │
+└─────────────────────────────────────┘
+```
+
+**Note**: The application uses HTTP-based communication instead of Python.NET for better reliability, debugging, and Python version compatibility. See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed design decisions.
+
+### Key Components
+
+#### Frontend (WinUI 3)
+- **ChatPage.xaml**: Main chat interface with message display
+- **PythonBridge.cs**: HTTP client service for backend communication
+- **MessageBubble.xaml**: Reusable message display control
+- **ThinkingIndicator.xaml**: Visual indicator for Claude's thinking process
+
+#### Backend (Python)
+- **http_server.py**: Flask HTTP server with REST endpoints
+- **api.py**: Core API module with streaming support
+  - `start_streaming_chat()`: Initiates background streaming thread
+  - `get_streaming_chunks()`: Returns queued chunks (non-blocking)
+  - `is_streaming_complete()`: Checks streaming status
+
+#### Streaming Pattern
+
+The application uses a queue-based polling pattern to handle streaming:
+
+1. **Python**: Background thread streams from Anthropic API → Thread-safe queue
+2. **C#**: Background task polls HTTP endpoint every 100ms → Updates UI via DispatcherQueue
+3. **UI**: Incrementally renders chunks as they arrive
+
+This approach provides process isolation, avoids GIL issues, and keeps the UI responsive. See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed architecture documentation.
+
+---
+
+## Building the Installer
+
+### Prerequisites
+
+- **Inno Setup 6** ([Download](https://jrsoftware.org/isdl.php))
+- **PyInstaller** (installed via build script)
+- All development prerequisites
+
+### Automated Build
+
+Run the PowerShell build script:
+
+```powershell
+cd installer
+.\build_installer.ps1
+```
+
+This script will:
+1. Compile Python backend with PyInstaller
+2. Build WinUI 3 application in Release mode
+3. Create Inno Setup installer
+
+The installer will be created at `installer/output/ChatAppSetup.exe`
+
+### Manual Build Steps
+
+1. **Build Python backend**:
+   ```bash
+   cd backend
+   pip install -r requirements-build.txt
+   python build_backend.py
+   ```
+   Output: `backend/dist/chat_backend.exe`
+
+2. **Build WinUI app**:
+   ```bash
+   cd App
+   dotnet build -c Release
+   ```
+
+3. **Create installer**:
+   - Open `installer/setup.iss` in Inno Setup Compiler
+   - Build → Compile
+
+### Installer Contents
+
+The installer packages:
+- WinUI 3 application binaries
+- Compiled Python backend (`chat_backend.exe`)
+- Python.NET runtime DLLs
+- Application shortcuts
+
+**Note**: The installer checks for .NET 8 runtime but does not bundle it. Users must install it separately.
+
+---
+
+## Troubleshooting
+
+### Python DLL Not Found
+
+**Error**: `Python DLL not found`
+
+**Solution**:
+1. Ensure Python 3.12 is installed from python.org (not Microsoft Store)
+2. Add Python to PATH during installation
+3. Verify `python312.dll` exists in Python installation directory
+4. Set `PYTHONNET_PYDLL` environment variable to full path of `python312.dll`
+
+### API Key Not Found
+
+**Error**: `Failed to initialize Python backend`
+
+**Solution**:
+1. Create `.env` file in project root
+2. Add: `ANTHROPIC_API_KEY=sk-ant-your-key`
+3. Ensure `python-dotenv` is installed: `pip install python-dotenv`
+
+### UI Freezes During Streaming
+
+**Error**: Application becomes unresponsive
+
+**Solution**:
+- This indicates GIL contention. Ensure all Python calls are in `Task.Run()`
+- Verify `DispatcherQueue.TryEnqueue()` is used for UI updates
+- Check that GIL is released between polls (using `using (Py.GIL())` blocks)
+
+### Module Not Found
+
+**Error**: `ModuleNotFoundError: No module named 'api'`
+
+**Solution**:
+1. Verify `backend` directory is in Python path
+2. Check `PythonBridge.cs` sets correct backend path
+3. Ensure `__init__.py` exists in `backend/` directory
+
+### Installer Build Fails
+
+**Error**: Inno Setup compilation errors
+
+**Solution**:
+1. Verify all build outputs exist:
+   - `App/bin/x64/Release/.../ChatApp.exe`
+   - `backend/dist/chat_backend.exe`
+2. Check file paths in `setup.iss` match your build configuration
+3. Ensure Inno Setup 6 is installed
+
+---
+
+## Project Structure
+
+For a complete project structure map, see [PROJECT_MAP.md](PROJECT_MAP.md).
+
+```
+interview-wesley-chat-app/
+├── App/                          # WinUI 3 Frontend
+│   ├── Pages/
+│   │   └── ChatPage.xaml         # Main chat interface
+│   ├── Controls/
+│   │   ├── MessageBubble.xaml    # Message display control
+│   │   └── ThinkingIndicator.xaml
+│   ├── Services/
+│   │   └── PythonBridge.cs       # HTTP client service
+│   ├── Models/
+│   │   ├── Message.cs
+│   │   └── StreamChunk.cs
+│   ├── Assets/
+│   │   └── app-icon.ico          # Application icon
+│   └── App.csproj
+├── backend/                      # Python Backend
+│   ├── api.py                    # Core API module
+│   ├── http_server.py            # Flask HTTP server
+│   └── requirements.txt
+├── .env                          # API key (gitignored)
+├── ARCHITECTURE.md               # Architecture documentation
+├── DEVELOPMENT.md                # Development process
+├── PROJECT_MAP.md                # Project structure map
+└── README.md                     # This file
+```
+
+---
+
+## Development Notes
+
+For detailed development process, see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+### Architecture
+
+- **HTTP-based communication**: Uses Flask (Python) and HttpClient (C#) instead of Python.NET
+- **Process isolation**: Python runs as separate process, crashes don't affect C# app
+- **Queue-based streaming**: Thread-safe queue for chunk delivery
+
+### Threading
+
+- All HTTP operations in `Task.Run()` (async/await)
+- Capture `DispatcherQueue` before background work
+- Use `TryEnqueue()` for UI updates from background threads
+
+### Streaming
+
+- Poll interval: 100ms (balance responsiveness vs CPU)
+- Queue-based pattern avoids callback complexity
+- Handle both thinking and text blocks separately
+- Background Python thread streams to queue, C# polls via HTTP
+
+---
+
+## Known Limitations
+
+- Requires Python 3.12 installed (not bundled in installer)
+- .NET 8 runtime must be installed separately
+- API key stored in `.env` file (consider secure storage for production)
+- No conversation persistence across sessions
+- Single conversation thread (no multiple chats)
+
+---
+
+## Future Improvements
+
+- [ ] Bundle Python runtime in installer
+- [ ] Secure API key storage (Windows Credential Manager)
+- [ ] Conversation history persistence
+- [ ] Multiple conversation threads
+- [ ] Copy message functionality
+- [ ] Export conversation history
+- [ ] Dark/light theme toggle
+- [ ] Settings panel for API configuration
+
+---
+
 # Full-Stack Developer Take-Home Assignment
 
 ## Welcome!
