@@ -18,17 +18,53 @@
                       HorizontalScrollBarVisibility="Disabled"
                       ZoomMode="Disabled">
             <StackPanel x:Name="MessagesPanel"
-                       Padding="16"
-                       Spacing="16">
+                       Padding="16,16,180,16">
                 <!-- Messages will be added here dynamically -->
             </StackPanel>
         </ScrollViewer>
 
+        <!-- Empty State / Welcome Message -->
+        <Border x:Name="EmptyStateBorder"
+                Grid.Row="0"
+                Visibility="Visible"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Padding="32"
+                MaxWidth="500">
+            <StackPanel HorizontalAlignment="Center">
+                <TextBlock Text="💬"
+                          FontSize="64"
+                          HorizontalAlignment="Center"
+                          Opacity="0.6"
+                          Margin="0,0,0,16"/>
+                <TextBlock Text="AI Chat Assistant"
+                          FontSize="24"
+                          FontWeight="SemiBold"
+                          HorizontalAlignment="Center"
+                          Margin="0,0,0,16"/>
+                <TextBlock Text="Start a conversation by typing a message below."
+                          FontSize="14"
+                          HorizontalAlignment="Center"
+                          TextAlignment="Center"
+                          Opacity="0.8"
+                          TextWrapping="Wrap"
+                          Margin="0,0,0,16"/>
+                <TextBlock Text="Press Enter to send, Shift+Enter for a new line."
+                          FontSize="12"
+                          HorizontalAlignment="Center"
+                          TextAlignment="Center"
+                          Opacity="0.6"
+                          TextWrapping="Wrap"
+                          Margin="0,8,0,0"/>
+            </StackPanel>
+        </Border>
+
         <!-- Input Area -->
         <Border Grid.Row="1"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="0,1,0,0">
+                Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
+                BorderBrush="{ThemeResource SystemControlForegroundBaseMediumBrush}"
+                BorderThickness="0,1,0,0"
+                Opacity="0.95">
             <Grid Padding="16"
                   ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
@@ -44,6 +80,7 @@
                          MinHeight="40"
                          MaxHeight="120"
                          VerticalAlignment="Center"
+                         Padding="12,8"
                          KeyDown="MessageInput_KeyDown">
                     <TextBox.KeyboardAccelerators>
                         <KeyboardAccelerator Key="Enter" 
@@ -58,19 +95,28 @@
                         Click="SendButton_Click"
                         IsEnabled="True"
                         MinWidth="80"
+                        Padding="16,8"
                         VerticalAlignment="Center"/>
             </Grid>
         </Border>
 
-        <!-- Loading Indicator -->
-        <ProgressRing x:Name="LoadingIndicator"
-                      Grid.Row="0"
-                      Width="40"
-                      Height="40"
-                      IsActive="False"
-                      HorizontalAlignment="Center"
-                      VerticalAlignment="Center"
-                      Visibility="Collapsed"/>
+        <!-- Loading Indicator Overlay -->
+        <Grid x:Name="LoadingIndicator"
+              Grid.Row="0"
+              Visibility="Collapsed"
+              Background="{ThemeResource SystemControlBackgroundBaseMediumBrush}"
+              Opacity="0.8">
+            <StackPanel HorizontalAlignment="Center"
+                       VerticalAlignment="Center">
+                <ProgressRing Width="40"
+                             Height="40"
+                             IsActive="True"
+                             Margin="0,0,0,12"/>
+                <TextBlock Text="Initializing..."
+                          FontSize="14"
+                          HorizontalAlignment="Center"/>
+            </StackPanel>
+        </Grid>
 
         <!-- Error Message -->
         <Border x:Name="ErrorBorder"
@@ -81,7 +127,8 @@
                 CornerRadius="4"
                 Visibility="Collapsed"
                 HorizontalAlignment="Stretch"
-                VerticalAlignment="Top">
+                VerticalAlignment="Top"
+                Opacity="0">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>

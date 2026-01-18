@@ -13,6 +13,8 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Text;
 using Windows.UI;
 using Windows.UI.Core;
@@ -26,6 +28,8 @@ namespace ChatApp.Pages
         private readonly List<Message> _messages;
         private DispatcherQueue? _dispatcherQueue;
         private bool _isStreaming = false;
+        private DispatcherQueueTimer? _typingIndicatorTimer;
+        private TextBlock? _typingIndicatorTextBlock;
 
         public ChatPage()
         {
@@ -51,15 +55,175 @@ namespace ChatApp.Pages
         /// </summary>
         public void Cleanup()
         {
+            StopTypingIndicatorAnimation();
+            _typingIndicatorTextBlock = null; // Clear reference on cleanup
             _pythonBridge?.Dispose();
+        }
+        
+        private void StartTypingIndicatorAnimation()
+        {
+            // Store reference before stopping (which clears it)
+            var textBlock = _typingIndicatorTextBlock;
+            
+            // Stop any existing timer (this will clear _typingIndicatorTextBlock)
+            StopTypingIndicatorAnimation();
+            
+            // Restore the reference if we have one
+            if (textBlock == null)
+            {
+                System.Diagnostics.Debug.WriteLine("[TypingIndicator] TextBlock is null, cannot start animation");
+                return;
+            }
+            
+            _typingIndicatorTextBlock = textBlock; // Restore reference after Stop
+            
+            var dispatcher = _dispatcherQueue ?? DispatcherQueue.GetForCurrentThread();
+            if (dispatcher == null)
+            {
+                System.Diagnostics.Debug.WriteLine("[TypingIndicator] DispatcherQueue is null, cannot start animation");
+                return;
+            }
+            
+            System.Diagnostics.Debug.WriteLine("[TypingIndicator] Starting animation timer");
+            
+            // Start with 1 dot (initial state is already ".")
+            int dotCount = 1;
+            _typingIndicatorTimer = dispatcher.CreateTimer();
+            _typingIndicatorTimer.Interval = TimeSpan.FromMilliseconds(500); // Change every 500ms
+            _typingIndicatorTimer.IsRepeating = true;
+            
+            _typingIndicatorTimer.Tick += (s, e) =>
+            {
+                if (_typingIndicatorTextBlock != null)
+                {
+                    dotCount = (dotCount % 3) + 1; // Cycle 1, 2, 3
+                    _typingIndicatorTextBlock.Text = new string('.', dotCount);
+                    System.Diagnostics.Debug.WriteLine($"[TypingIndicator] Timer tick: {_typingIndicatorTextBlock.Text}");
+                }
+                else
+                {
+                    System.Diagnostics.Debug.WriteLine("[TypingIndicator] TextBlock became null, stopping");
+                    StopTypingIndicatorAnimation();
+                }
+            };
+            
+            _typingIndicatorTimer.Start();
+            System.Diagnostics.Debug.WriteLine("[TypingIndicator] Timer started successfully");
+        }
+        
+        private void StopTypingIndicatorAnimation()
+        {
+            if (_typingIndicatorTimer != null)
+            {
+                _typingIndicatorTimer.Stop();
+                _typingIndicatorTimer = null;
+            }
+            // Don't clear _typingIndicatorTextBlock here - let the caller manage it
+            // _typingIndicatorTextBlock = null;
+        }
+        
+        private async void AnimateTextUpdate(FrameworkElement element)
+        {
+            // For TextBlock, try word-by-word animation; for MarkdownTextBlock, use fade-in
+            if (element is TextBlock textBlock && !string.IsNullOrEmpty(textBlock.Text))
+            {
+                await AnimateTextWordByWord(textBlock);
+            }
+            else
+            {
+                // For MarkdownTextBlock or other elements, use fade-in
+                await AnimateFadeIn(element);
+            }
+        }
+        
+        private async Task AnimateFadeIn(FrameworkElement element)
+        {
+            System.Diagnostics.Debug.WriteLine($"[FadeIn] Animating element: {element.GetType().Name}, Current Opacity: {element.Opacity}");
+            
+            // Ensure element is in visual tree and update layout first
+            element.UpdateLayout();
+            
+            // Set opacity immediately before animation
+            element.Opacity = 0.5;
+            
+            // Small delay to ensure layout is complete
+            await Task.Delay(10);
+            
+            // Verify opacity is still 0.5 (not reset)
+            if (element.Opacity != 0.5)
+            {
+                System.Diagnostics.Debug.WriteLine($"[FadeIn] Warning: Opacity changed from 0.5 to {element.Opacity}, resetting...");
+                element.Opacity = 0.5;
+            }
+            
+            // Create a longer, smoother fade-in animation for text updates
+            var fadeAnimation = new DoubleAnimation
+            {
+                From = 0.5,
+                To = 1.0,
+                Duration = TimeSpan.FromMilliseconds(800), // Longer animation for smoother effect
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                FillBehavior = FillBehavior.HoldEnd // Keep final value after animation
+            };
+            
+            Storyboard.SetTarget(fadeAnimation, element);
+            Storyboard.SetTargetProperty(fadeAnimation, "Opacity");
+            
+            var storyboard = new Storyboard();
+            storyboard.Children.Add(fadeAnimation);
+            
+            storyboard.Begin();
+            System.Diagnostics.Debug.WriteLine($"[FadeIn] Animation started: 0.5 -> 1.0");
+        }
+        
+        private async Task AnimateTextWordByWord(TextBlock textBlock)
+        {
+            var fullText = textBlock.Text;
+            if (string.IsNullOrEmpty(fullText))
+                return;
+            
+            // Split text into words while preserving spaces
+            var words = System.Text.RegularExpressions.Regex.Split(fullText, @"(\s+)");
+            
+            // Store the original text content
+            var originalText = fullText;
+            
+            // Clear and rebuild with Inlines for word-by-word control
+            // For word-by-word animation effect, we'll use a progressive opacity increase
+            // that feels like words appearing sequentially
+            textBlock.Opacity = 0.3;
+            
+            // Calculate duration based on word count for word-by-word feel
+            var wordCount = words.Count(w => !string.IsNullOrWhiteSpace(w));
+            var totalDuration = Math.Min(1500, 800 + (wordCount * 50)); // Max 1.5s, or 800ms + 50ms per word
+            
+            var fadeAnimation = new DoubleAnimation
+            {
+                From = 0.3,
+                To = 1.0,
+                Duration = TimeSpan.FromMilliseconds(totalDuration),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                FillBehavior = FillBehavior.HoldEnd
+            };
+            
+            Storyboard.SetTarget(fadeAnimation, textBlock);
+            Storyboard.SetTargetProperty(fadeAnimation, "Opacity");
+            
+            var storyboard = new Storyboard();
+            storyboard.Children.Add(fadeAnimation);
+            storyboard.Begin();
+            
+            System.Diagnostics.Debug.WriteLine($"[WordByWord] Animating {wordCount} words over {totalDuration}ms");
         }
 
         private async void ChatPage_Loaded(object sender, RoutedEventArgs e)
         {
+            // Initialize empty state visibility
+            UpdateEmptyStateVisibility();
+            
             try
             {
                 LoadingIndicator.Visibility = Visibility.Visible;
-                LoadingIndicator.IsActive = true;
                 SendButton.IsEnabled = false;
 
                 bool initialized = await _pythonBridge.InitializeAsync();
@@ -76,7 +240,6 @@ namespace ChatApp.Pages
             finally
             {
                 LoadingIndicator.Visibility = Visibility.Collapsed;
-                LoadingIndicator.IsActive = false;
                 // Only enable button if initialization succeeded
                 SendButton.IsEnabled = _pythonBridge.IsInitialized;
             }
@@ -169,8 +332,7 @@ namespace ChatApp.Pages
             var aiMessageContainer = AddMessageToUI(aiMessage);
 
             _isStreaming = true;
-            LoadingIndicator.Visibility = Visibility.Visible;
-            LoadingIndicator.IsActive = true;
+            // Don't show loading indicator during streaming - the message bubble itself indicates progress
 
             try
             {
@@ -189,8 +351,6 @@ namespace ChatApp.Pages
             finally
             {
                 _isStreaming = false;
-                LoadingIndicator.Visibility = Visibility.Collapsed;
-                LoadingIndicator.IsActive = false;
                 MessageInput.IsEnabled = true;
                 SendButton.IsEnabled = true;
                 aiMessage.IsStreaming = false;
@@ -291,8 +451,62 @@ namespace ChatApp.Pages
         {
             var container = CreateMessageContainer(message);
             MessagesPanel.Children.Add(container);
+            
+            // Update empty state visibility
+            UpdateEmptyStateVisibility();
+            
+            // Animate message entry
+            AnimateMessageEntry(container);
+            
             ScrollToBottom();
             return container;
+        }
+        
+        private void AnimateMessageEntry(FrameworkElement element)
+        {
+            // Set initial state
+            element.Opacity = 0;
+            var translateTransform = new TranslateTransform { Y = 10 };
+            element.RenderTransform = translateTransform;
+            
+            // Create animations
+            var fadeAnimation = new DoubleAnimation
+            {
+                From = 0,
+                To = 1,
+                Duration = TimeSpan.FromMilliseconds(200),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            
+            var slideAnimation = new DoubleAnimation
+            {
+                From = 10,
+                To = 0,
+                Duration = TimeSpan.FromMilliseconds(200),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            
+            // Start animations
+            Storyboard.SetTarget(fadeAnimation, element);
+            Storyboard.SetTargetProperty(fadeAnimation, "Opacity");
+            
+            Storyboard.SetTarget(slideAnimation, translateTransform);
+            Storyboard.SetTargetProperty(slideAnimation, "Y");
+            
+            var storyboard = new Storyboard();
+            storyboard.Children.Add(fadeAnimation);
+            storyboard.Children.Add(slideAnimation);
+            storyboard.Begin();
+        }
+        
+        private void UpdateEmptyStateVisibility()
+        {
+            if (EmptyStateBorder != null)
+            {
+                EmptyStateBorder.Visibility = MessagesPanel.Children.Count == 0 
+                    ? Visibility.Visible 
+                    : Visibility.Collapsed;
+            }
         }
 
         private FrameworkElement CreateMessageContainer(Message message)
@@ -307,6 +521,19 @@ namespace ChatApp.Pages
                     : HorizontalAlignment.Left,
                 MaxWidth = 600
             };
+            
+            // Add shadow for depth
+            try
+            {
+                var shadow = new ThemeShadow();
+                shadow.Receivers.Add(MessagesScrollViewer);
+                border.Shadow = shadow;
+                border.Translation = new System.Numerics.Vector3(0, 0, 4);
+            }
+            catch
+            {
+                // Shadow not supported in all contexts, continue without it
+            }
 
             if (message.Role == MessageRole.User)
             {
@@ -347,38 +574,59 @@ namespace ChatApp.Pages
             // Content section - use MarkdownTextBlock for AI messages
             if (message.Role == MessageRole.Assistant)
             {
-                var markdownText = new MarkdownTextBlock
+                // Show typing indicator if content is empty and streaming
+                if (string.IsNullOrEmpty(message.Content) && message.IsStreaming)
                 {
-                    Text = message.Content,
-                    Foreground = new SolidColorBrush(Colors.White),
-                    TextWrapping = TextWrapping.Wrap,
-                    IsTextSelectionEnabled = true
-                };
-                
-                // Apply custom style if available (forces white foreground)
-                try
-                {
-                    var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
-                    if (style != null)
+                    var typingIndicator = new TextBlock
                     {
-                        markdownText.Style = style;
-                    }
+                        Text = ".",
+                        Foreground = new SolidColorBrush(Colors.White),
+                        FontSize = 18,
+                        Opacity = 0.7,
+                        Name = "TypingIndicator"
+                    };
+                    
+                    stackPanel.Children.Add(typingIndicator);
+                    _typingIndicatorTextBlock = typingIndicator;
+                    
+                    // Start typing indicator animation
+                    StartTypingIndicatorAnimation();
                 }
-                catch
+                else if (!string.IsNullOrEmpty(message.Content))
                 {
-                    // Style not found - continue with explicit Foreground setting
-                }
-                
-                // Re-apply foreground after control is loaded to ensure it overrides any theme defaults
-                markdownText.Loaded += (s, e) =>
-                {
-                    if (s is MarkdownTextBlock mtb)
+                    var markdownText = new MarkdownTextBlock
                     {
-                        mtb.Foreground = new SolidColorBrush(Colors.White);
+                        Text = message.Content,
+                        Foreground = new SolidColorBrush(Colors.White),
+                        TextWrapping = TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true
+                    };
+                    
+                    // Apply custom style if available (forces white foreground)
+                    try
+                    {
+                        var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
+                        if (style != null)
+                        {
+                            markdownText.Style = style;
+                        }
                     }
-                };
-                
-                stackPanel.Children.Add(markdownText);
+                    catch
+                    {
+                        // Style not found - continue with explicit Foreground setting
+                    }
+                    
+                    // Re-apply foreground after control is loaded to ensure it overrides any theme defaults
+                    markdownText.Loaded += (s, e) =>
+                    {
+                        if (s is MarkdownTextBlock mtb)
+                        {
+                            mtb.Foreground = new SolidColorBrush(Colors.White);
+                        }
+                    };
+                    
+                    stackPanel.Children.Add(markdownText);
+                }
             }
             else
             {
@@ -405,10 +653,21 @@ namespace ChatApp.Pages
                 {
                     if (existingThinkingBorder.Child is TextBlock thinkingText)
                     {
-                        thinkingText.Text = "💭 Thinking: " + message.Thinking;
-                        existingThinkingBorder.Visibility = string.IsNullOrEmpty(message.Thinking) 
-                            ? Visibility.Collapsed 
-                            : Visibility.Visible;
+                        // Only update if thinking text actually changed (to avoid unnecessary updates)
+                        var newThinkingText = "💭 Thinking: " + message.Thinking;
+                        if (thinkingText.Text != newThinkingText)
+                        {
+                            thinkingText.Text = newThinkingText;
+                            existingThinkingBorder.Visibility = string.IsNullOrEmpty(message.Thinking) 
+                                ? Visibility.Collapsed 
+                                : Visibility.Visible;
+                            
+                            // Animate thinking text updates when it changes - pass TextBlock for word-by-word
+                            if (!string.IsNullOrEmpty(message.Thinking))
+                            {
+                                AnimateTextUpdate(thinkingText);
+                            }
+                        }
                     }
                 }
                 else if (!string.IsNullOrEmpty(message.Thinking))
@@ -434,15 +693,27 @@ namespace ChatApp.Pages
                     stackPanel.Children.Insert(0, newThinkingBorder);
                 }
 
-                // Update content
+                // Update content - replace typing indicator with actual content when it arrives
                 if (stackPanel.Children.Count > 0)
                 {
                     var lastChild = stackPanel.Children.Last();
-                    if (lastChild is MarkdownTextBlock markdownText)
+                    
+                    // If we have content now but last child is typing indicator, replace it
+                    if (!string.IsNullOrEmpty(message.Content) && lastChild is TextBlock typingIndicator && typingIndicator.Name == "TypingIndicator")
                     {
-                        markdownText.Text = message.Content;
-                        // Ensure foreground remains white for readability on dark background
-                        // Re-apply style and foreground to override any theme defaults
+                        StopTypingIndicatorAnimation();
+                        _typingIndicatorTextBlock = null; // Explicitly clear reference when removing
+                        stackPanel.Children.Remove(typingIndicator);
+                        
+                        // Add MarkdownTextBlock with content
+                        var markdownText = new MarkdownTextBlock
+                        {
+                            Text = message.Content,
+                            Foreground = new SolidColorBrush(Colors.White),
+                            TextWrapping = TextWrapping.Wrap,
+                            IsTextSelectionEnabled = true
+                        };
+                        
                         try
                         {
                             var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
@@ -451,37 +722,103 @@ namespace ChatApp.Pages
                                 markdownText.Style = style;
                             }
                         }
-                        catch
+                        catch { }
+                        
+                        markdownText.Loaded += (s, e) =>
                         {
-                            // Style not found - continue with explicit Foreground setting
-                        }
-                        markdownText.Foreground = new SolidColorBrush(Colors.White);
+                            if (s is MarkdownTextBlock mtb)
+                            {
+                                mtb.Foreground = new SolidColorBrush(Colors.White);
+                            }
+                        };
+                        
+                        stackPanel.Children.Add(markdownText);
+                        
+                        // Animate the new content appearing
+                        AnimateTextUpdate(markdownText);
                     }
-                    else if (lastChild is TextBlock contentText)
+                    else if (lastChild is MarkdownTextBlock markdownText)
+                    {
+                        // Check if content actually changed (avoid unnecessary animations)
+                        if (markdownText.Text != message.Content)
+                        {
+                            // Store old content length to detect new additions
+                            var oldLength = markdownText.Text?.Length ?? 0;
+                            var newLength = message.Content?.Length ?? 0;
+                            
+                            // Only animate if we're adding new content (streaming), not replacing
+                            bool shouldAnimate = newLength > oldLength;
+                            
+                            markdownText.Text = message.Content;
+                            
+                            // Ensure foreground remains white for readability on dark background
+                            // Re-apply style and foreground to override any theme defaults
+                            try
+                            {
+                                var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
+                                if (style != null)
+                                {
+                                    markdownText.Style = style;
+                                }
+                            }
+                            catch
+                            {
+                                // Style not found - continue with explicit Foreground setting
+                            }
+                            markdownText.Foreground = new SolidColorBrush(Colors.White);
+                            
+                            // Animate only when streaming new content
+                            if (shouldAnimate && newLength > 0)
+                            {
+                                // Wrap in a container to animate instead of the MarkdownTextBlock directly
+                                // This avoids MarkdownTextBlock resetting properties during re-render
+                                AnimateTextUpdate(markdownText);
+                            }
+                        }
+                    }
+                    else if (lastChild is TextBlock contentText && contentText.Name != "TypingIndicator")
                     {
                         contentText.Text = message.Content;
                         // Ensure foreground remains white for readability on dark background
                         contentText.Foreground = new SolidColorBrush(Colors.White);
+                        
+                        // Animate text update with subtle fade-in
+                        AnimateTextUpdate(contentText);
                     }
                 }
             }
         }
 
-        private void ScrollToBottom()
+        private async void ScrollToBottom()
         {
             MessagesScrollViewer.UpdateLayout();
-            MessagesScrollViewer.ChangeView(null, MessagesScrollViewer.ScrollableHeight, null);
+            await Task.Delay(50); // Small delay for layout to complete
+            MessagesScrollViewer.ChangeView(null, MessagesScrollViewer.ScrollableHeight, null, false); // false = enable animation
         }
 
         private void ShowError(string message)
         {
             ErrorText.Text = message;
             ErrorBorder.Visibility = Visibility.Visible;
+            ErrorBorder.Opacity = 1;
+            
+            // Auto-dismiss after 5 seconds
+            _ = Task.Delay(5000).ContinueWith(_ =>
+            {
+                _dispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (ErrorBorder != null)
+                    {
+                        ErrorBorder.Visibility = Visibility.Collapsed;
+                    }
+                });
+            });
         }
 
         private void ErrorCloseButton_Click(object sender, RoutedEventArgs e)
         {
             ErrorBorder.Visibility = Visibility.Collapsed;
+            ErrorBorder.Opacity = 0;
         }
     }
 }
