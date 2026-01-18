@@ -1,4 +1,5 @@
 using ChatApp.Models;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -12,7 +13,7 @@ namespace ChatApp.Controls
             DependencyProperty.Register(nameof(Message), typeof(Message), typeof(MessageBubble),
                 new PropertyMetadata(null, OnMessageChanged));
 
-        public static readonly DependencyProperty HorizontalAlignmentProperty =
+        public static new readonly DependencyProperty HorizontalAlignmentProperty =
             DependencyProperty.Register(nameof(HorizontalAlignment), typeof(HorizontalAlignment), typeof(MessageBubble),
                 new PropertyMetadata(HorizontalAlignment.Left));
 
@@ -26,7 +27,7 @@ namespace ChatApp.Controls
             set => SetValue(MessageProperty, value);
         }
 
-        public HorizontalAlignment HorizontalAlignment
+        public new HorizontalAlignment HorizontalAlignment
         {
             get => (HorizontalAlignment)GetValue(HorizontalAlignmentProperty);
             set => SetValue(HorizontalAlignmentProperty, value);
@@ -35,12 +36,24 @@ namespace ChatApp.Controls
         public Color BackgroundColor
         {
             get => (Color)GetValue(BackgroundColorProperty);
-            set => SetValue(BackgroundColorProperty, value);
+            set
+            {
+                SetValue(BackgroundColorProperty, value);
+                if (BackgroundBrush != null)
+                {
+                    BackgroundBrush.Color = value;
+                }
+            }
         }
 
         public MessageBubble()
         {
             this.InitializeComponent();
+            // Set default background color
+            if (BackgroundBrush != null)
+            {
+                BackgroundBrush.Color = BackgroundColor;
+            }
         }
 
         private static void OnMessageChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)

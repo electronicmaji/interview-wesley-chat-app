@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -5,10 +6,17 @@ using System.Threading.Tasks;
 using ChatApp.Models;
 using ChatApp.Services;
 using CommunityToolkit.WinUI.UI.Controls;
+using Microsoft.UI;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Text;
+using Windows.UI;
+using Windows.UI.Core;
+using Windows.UI.Text;
 
 namespace ChatApp.Pages
 {
@@ -43,10 +51,6 @@ namespace ChatApp.Pages
                 {
                     ShowError("Failed to initialize Python backend. Please check your API key in the .env file.");
                 }
-                else
-                {
-                    SendButton.IsEnabled = true;
-                }
             }
             catch (Exception ex)
             {
@@ -56,22 +60,53 @@ namespace ChatApp.Pages
             {
                 LoadingIndicator.Visibility = Visibility.Collapsed;
                 LoadingIndicator.IsActive = false;
+                // Only enable button if initialization succeeded
+                SendButton.IsEnabled = _pythonBridge.IsInitialized;
             }
         }
 
         private async void SendButton_Click(object sender, RoutedEventArgs e)
         {
+            try
+            {
+                await SendMessageAsync();
+            }
+            catch (Exception ex)
+            {
+                // Handle any unexpected errors
+                ShowError($"Error: {ex.Message}");
+            }
+        }
+
+        private async void EnterKey_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+        {
+            // This fires when Enter is pressed without modifiers
+            args.Handled = true;
             await SendMessageAsync();
         }
 
-        private async void MessageInput_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+        private async void MessageInput_KeyDown(object sender, KeyRoutedEventArgs e)
         {
             if (e.Key == Windows.System.VirtualKey.Enter)
             {
-                if (Windows.System.VirtualKeyModifiers.Shift != (Windows.System.VirtualKeyModifiers.Shift & e.KeyModifiers))
+                // Check if Shift is pressed - if so, allow new line (don't handle the event)
+                // The KeyboardAccelerator will handle Enter without Shift
+                try
                 {
-                    e.Handled = true;
-                    await SendMessageAsync();
+                    var keyboardState = InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift);
+                    bool isShiftPressed = (keyboardState & Windows.UI.Core.CoreVirtualKeyStates.Down) == Windows.UI.Core.CoreVirtualKeyStates.Down;
+                    
+                    if (isShiftPressed)
+                    {
+                        // Shift+Enter - allow TextBox to handle it for new line
+                        // Don't mark as handled, let it bubble up
+                        return;
+                    }
+                    // If Shift is not pressed, the KeyboardAccelerator will handle it
+                }
+                catch
+                {
+                    // If we can't check, let KeyboardAccelerator handle it
                 }
             }
         }
@@ -82,6 +117,13 @@ namespace ChatApp.Pages
             
             if (string.IsNullOrEmpty(messageText) || _isStreaming)
                 return;
+
+            // Check if bridge is initialized before attempting to send
+            if (!_pythonBridge.IsInitialized)
+            {
+                ShowError("Python backend is not initialized. Please restart the application.");
+                return;
+            }
 
             // Clear input
             MessageInput.Text = "";
@@ -251,11 +293,11 @@ namespace ChatApp.Pages
 
             if (message.Role == MessageRole.User)
             {
-                border.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 120, 212)); // Blue
+                border.Background = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)); // Blue
             }
             else
             {
-                border.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 59, 59, 59)); // Dark gray
+                border.Background = new SolidColorBrush(Color.FromArgb(255, 59, 59, 59)); // Dark gray
             }
 
             var stackPanel = new StackPanel();
@@ -264,9 +306,9 @@ namespace ChatApp.Pages
             // Thinking section (if any)
             if (!string.IsNullOrEmpty(message.Thinking))
             {
-                var thinkingBorder = new Border
+                var thinkingBorderInner = new Border
                 {
-                    Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 74, 85, 104)),
+                    Background = new SolidColorBrush(Color.FromArgb(255, 74, 85, 104)),
                     Padding = new Thickness(8),
                     CornerRadius = new CornerRadius(4),
                     Margin = new Thickness(0, 0, 0, 8)
@@ -275,13 +317,13 @@ namespace ChatApp.Pages
                 var thinkingText = new TextBlock
                 {
                     Text = "💭 Thinking: " + message.Thinking,
-                    Foreground = new SolidColorBrush(Windows.UI.Colors.White),
+                    Foreground = new SolidColorBrush(Colors.White),
                     TextWrapping = TextWrapping.Wrap,
                     FontStyle = Windows.UI.Text.FontStyle.Italic
                 };
 
-                thinkingBorder.Child = thinkingText;
-                stackPanel.Children.Add(thinkingBorder);
+                thinkingBorderInner.Child = thinkingText;
+                stackPanel.Children.Add(thinkingBorderInner);
             }
 
             // Content section - use MarkdownTextBlock for AI messages
@@ -290,7 +332,7 @@ namespace ChatApp.Pages
                 var markdownText = new MarkdownTextBlock
                 {
                     Text = message.Content,
-                    Foreground = new SolidColorBrush(Windows.UI.Colors.White),
+                    Foreground = new SolidColorBrush(Colors.White),
                     TextWrapping = TextWrapping.Wrap,
                     IsTextSelectionEnabled = true
                 };
@@ -301,7 +343,7 @@ namespace ChatApp.Pages
                 var contentText = new TextBlock
                 {
                     Text = message.Content,
-                    Foreground = new SolidColorBrush(Windows.UI.Colors.White),
+                    Foreground = new SolidColorBrush(Colors.White),
                     TextWrapping = TextWrapping.Wrap
                 };
                 stackPanel.Children.Add(contentText);
@@ -317,12 +359,12 @@ namespace ChatApp.Pages
             if (container is Border border && border.Child is StackPanel stackPanel)
             {
                 // Update thinking
-                if (stackPanel.Children.Count > 0 && stackPanel.Children[0] is Border thinkingBorder)
+                if (stackPanel.Children.Count > 0 && stackPanel.Children[0] is Border existingThinkingBorder)
                 {
-                    if (thinkingBorder.Child is TextBlock thinkingText)
+                    if (existingThinkingBorder.Child is TextBlock thinkingText)
                     {
                         thinkingText.Text = "💭 Thinking: " + message.Thinking;
-                        thinkingBorder.Visibility = string.IsNullOrEmpty(message.Thinking) 
+                        existingThinkingBorder.Visibility = string.IsNullOrEmpty(message.Thinking) 
                             ? Visibility.Collapsed 
                             : Visibility.Visible;
                     }
@@ -330,24 +372,24 @@ namespace ChatApp.Pages
                 else if (!string.IsNullOrEmpty(message.Thinking))
                 {
                     // Add thinking section if it doesn't exist
-                    var thinkingBorder = new Border
+                    var newThinkingBorder = new Border
                     {
-                        Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 74, 85, 104)),
+                        Background = new SolidColorBrush(Color.FromArgb(255, 74, 85, 104)),
                         Padding = new Thickness(8),
                         CornerRadius = new CornerRadius(4),
                         Margin = new Thickness(0, 0, 0, 8)
                     };
 
-                    var thinkingText = new TextBlock
+                    var newThinkingText = new TextBlock
                     {
                         Text = "💭 Thinking: " + message.Thinking,
-                        Foreground = new SolidColorBrush(Windows.UI.Colors.White),
+                        Foreground = new SolidColorBrush(Colors.White),
                         TextWrapping = TextWrapping.Wrap,
                         FontStyle = Windows.UI.Text.FontStyle.Italic
                     };
 
-                    thinkingBorder.Child = thinkingText;
-                    stackPanel.Children.Insert(0, thinkingBorder);
+                    newThinkingBorder.Child = newThinkingText;
+                    stackPanel.Children.Insert(0, newThinkingBorder);
                 }
 
                 // Update content
