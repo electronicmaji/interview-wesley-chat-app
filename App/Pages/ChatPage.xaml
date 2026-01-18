@@ -44,7 +44,13 @@
                          MinHeight="40"
                          MaxHeight="120"
                          VerticalAlignment="Center"
-                         KeyDown="MessageInput_KeyDown"/>
+                         KeyDown="MessageInput_KeyDown">
+                    <TextBox.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="Enter" 
+                                             Modifiers="None"
+                                             Invoked="EnterKey_Invoked" />
+                    </TextBox.KeyboardAccelerators>
+                </TextBox>
 
                 <Button x:Name="SendButton"
                         Grid.Column="1"
