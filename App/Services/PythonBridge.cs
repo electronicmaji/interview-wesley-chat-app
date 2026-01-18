@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -24,6 +25,7 @@ namespace ChatApp.Services
         private readonly HttpClient _httpClient;
         private readonly string _backendPath;
         private readonly string _pythonExePath;
+        private readonly string _authToken;
         private const string BaseUrl = "http://localhost:8765";
         private const int ServerStartupTimeout = 10000; // 10 seconds
 
@@ -41,12 +43,27 @@ namespace ChatApp.Services
                 throw new Exception($"Found Python at '{_pythonExePath}' but it appears to be a Windows Store alias (non-functional). Please install Python from https://www.python.org/downloads/ or disable Store aliases in Settings > Apps > Advanced app settings > App execution aliases.");
             }
 
+            // Generate a cryptographically secure random token (32 bytes = 256 bits, base64 encoded)
+            _authToken = GenerateAuthToken();
+
             // Create HttpClient with timeout
             _httpClient = new HttpClient
             {
                 Timeout = TimeSpan.FromSeconds(30),
                 BaseAddress = new Uri(BaseUrl)
             };
+        }
+
+        private string GenerateAuthToken()
+        {
+            // Generate 32 bytes (256 bits) of cryptographically secure random data
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                var tokenBytes = new byte[32];
+                rng.GetBytes(tokenBytes);
+                // Convert to base64 string for easy transport
+                return Convert.ToBase64String(tokenBytes);
+            }
         }
 
         private string? FindBackendDirectory()
@@ -91,6 +108,88 @@ namespace ChatApp.Services
             return null;
         }
 
+        private void KillExistingServersOnPort(int port)
+        {
+            try
+            {
+                // Use netstat to find processes using the port
+                // Use cmd.exe to run the piped command
+                var netstatInfo = new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c netstat -ano | findstr :{port}",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+
+                using (var netstatProcess = Process.Start(netstatInfo))
+                {
+                    if (netstatProcess == null)
+                        return;
+
+                    var output = netstatProcess.StandardOutput.ReadToEnd();
+                    netstatProcess.WaitForExit(2000);
+
+                    // Parse output to find LISTENING line and extract PID
+                    // Format: "TCP    127.0.0.1:8765         0.0.0.0:0              LISTENING       5196"
+                    var lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    foreach (var line in lines)
+                    {
+                        if (line.Contains("LISTENING", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Extract PID (last number in the line)
+                            var parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                            if (parts.Length > 0)
+                            {
+                                var lastPart = parts[parts.Length - 1];
+                                if (int.TryParse(lastPart, out int pid))
+                                {
+                                    try
+                                    {
+                                        // Kill the process
+                                        var killInfo = new ProcessStartInfo
+                                        {
+                                            FileName = "taskkill",
+                                            Arguments = $"/PID {pid} /F",
+                                            UseShellExecute = false,
+                                            RedirectStandardOutput = true,
+                                            RedirectStandardError = true,
+                                            CreateNoWindow = true
+                                        };
+
+                                        using (var killProcess = Process.Start(killInfo))
+                                        {
+                                            if (killProcess != null)
+                                            {
+                                                killProcess.WaitForExit(2000);
+                                                System.Diagnostics.Debug.WriteLine($"[PythonBridge] Killed existing server process (PID: {pid})");
+                                            }
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        // Process might already be gone, or we don't have permission
+                                        System.Diagnostics.Debug.WriteLine($"[PythonBridge] Could not kill process {pid}: {ex.Message}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Give the port a moment to be released
+                System.Threading.Thread.Sleep(500);
+            }
+            catch (Exception ex)
+            {
+                // If we can't check/kill existing servers, log and continue
+                // The new server startup will fail if port is still in use, which is fine
+                System.Diagnostics.Debug.WriteLine($"[PythonBridge] Error checking for existing servers: {ex.Message}");
+            }
+        }
+
         public async Task<bool> InitializeAsync()
         {
             if (_isInitialized)
@@ -98,32 +197,12 @@ namespace ChatApp.Services
 
             try
             {
-                // First, try to connect to existing server
-                // If it works, reuse it (might be from previous run)
-                try
-                {
-                    using (var testClient = new HttpClient { Timeout = TimeSpan.FromSeconds(2) })
-                    {
-                        testClient.BaseAddress = new Uri(BaseUrl);
-                        var testResponse = await testClient.GetAsync("/health");
-                        if (testResponse.IsSuccessStatusCode)
-                        {
-                            System.Diagnostics.Debug.WriteLine("[PythonBridge] Existing server found, reusing it");
-                            // Server is already running, just initialize
-                            var existingInitResult = await CallHttpMethod<bool>("initialize", HttpMethod.Post, null);
-                            if (existingInitResult)
-                            {
-                                _isInitialized = true;
-                                return true;
-                            }
-                        }
-                    }
-                }
-                catch
-                {
-                    // No existing server or it's not responding, continue to start a new one
-                    System.Diagnostics.Debug.WriteLine("[PythonBridge] No existing server found, starting new one");
-                }
+                // Note: We don't reuse existing servers because each app instance has its own authentication token.
+                // Reusing a server from a previous instance would cause authentication failures.
+                // Always start a fresh server process for each app instance.
+
+                // Kill any existing servers on port 8765 to prevent port conflicts and token mismatches
+                KillExistingServersOnPort(8765);
 
                 // Start Python HTTP server
                 var serverScript = Path.Combine(_backendPath, "http_server.py");
@@ -147,6 +226,9 @@ namespace ChatApp.Services
                     CreateNoWindow = true,
                     WorkingDirectory = _backendPath
                 };
+
+                // Pass authentication token to Python process via environment variable
+                startInfo.EnvironmentVariables["CHAT_APP_AUTH_TOKEN"] = _authToken;
 
                 _pythonProcess = new Process { StartInfo = startInfo };
                 _pythonProcess.Start();
@@ -251,6 +333,13 @@ namespace ChatApp.Services
                 {
                     request = new HttpRequestMessage(HttpMethod.Get, $"/{endpoint}");
                     System.Diagnostics.Debug.WriteLine($"[PythonBridge] GET /{endpoint}");
+                }
+
+                // Add authentication token to all requests (except health check in WaitForServerReadyAsync)
+                // Health check doesn't require auth since it's used before the token is established
+                if (endpoint != "health")
+                {
+                    request.Headers.Add("X-Auth-Token", _authToken);
                 }
 
                 var response = await _httpClient.SendAsync(request);

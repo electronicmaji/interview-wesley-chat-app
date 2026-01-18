@@ -2,6 +2,7 @@
 HTTP server for chat application.
 Communicates with C# via HTTP REST API.
 """
+import os
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from api import (
@@ -15,6 +16,29 @@ from api import (
 
 app = Flask(__name__)
 CORS(app)  # Allow C# to call from localhost
+
+# Read authentication token from environment variable
+# This token is set by C# when starting the Python process
+AUTH_TOKEN = os.getenv("CHAT_APP_AUTH_TOKEN")
+
+@app.before_request
+def validate_auth_token():
+    """Validate authentication token on all requests except /health endpoint."""
+    # Skip validation for health check endpoint (used during server startup)
+    if request.path == "/health":
+        return None
+    
+    # Get token from request header
+    request_token = request.headers.get("X-Auth-Token")
+    
+    # Validate token exists and matches expected value
+    if not AUTH_TOKEN:
+        return jsonify({"error": "Server authentication not configured"}), 500
+    
+    if not request_token or request_token != AUTH_TOKEN:
+        return jsonify({"error": "Unauthorized"}), 401
+    
+    return None  # Continue processing the request
 
 @app.route('/health', methods=['GET'])
 def health():
