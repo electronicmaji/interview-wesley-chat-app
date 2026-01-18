@@ -3,20 +3,16 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:controls="using:CommunityToolkit.WinUI.UI.Controls"
              xmlns:animations="using:CommunityToolkit.WinUI.UI.Animations">
-    <UserControl.Resources>
-        <animations:Implicit.ShowAnimations>
-            <animations:FadeInAnimation Duration="0:0:0.3"/>
-            <animations:SlideInAnimation From="Bottom" Duration="0:0:0.3"/>
-        </animations:Implicit.ShowAnimations>
-    </UserControl.Resources>
     
-    <controls:Card Padding="12"
-                   Margin="0,0,0,16"
-                   MaxWidth="600"
-                   HorizontalAlignment="{x:Bind HorizontalAlignment, Mode=OneWay}">
-        <controls:Card.Background>
-            <SolidColorBrush Color="{x:Bind BackgroundColor, Mode=OneWay}"/>
-        </controls:Card.Background>
+    <Border x:Name="CardControl"
+            Padding="12"
+            Margin="0,0,0,16"
+            MaxWidth="600"
+            CornerRadius="8"
+            HorizontalAlignment="{x:Bind HorizontalAlignment, Mode=OneWay}">
+        <Border.Background>
+            <SolidColorBrush x:Name="BackgroundBrush" Color="Gray"/>
+        </Border.Background>
         
         <StackPanel Spacing="8">
             <!-- Thinking Section -->
@@ -43,5 +39,5 @@
             <!-- Content Section -->
             <ContentPresenter x:Name="ContentPresenter"/>
         </StackPanel>
-    </controls:Card>
+    </Border>
 </UserControl>
