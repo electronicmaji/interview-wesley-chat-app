@@ -214,6 +214,78 @@ The installer packages:
 
 ---
 
+## Installing the Application
+
+### For End Users
+
+This section provides installation instructions for end users who have received the `ChatAppSetup.exe` installer.
+
+#### Prerequisites
+
+Before installing, ensure your system meets these requirements:
+
+- **Windows 10 or Windows 11** (64-bit)
+- **.NET 8 Desktop Runtime** ([Download here](https://dotnet.microsoft.com/download/dotnet/8.0))
+  - Required for WinUI 3 applications
+  - The installer may check for this and prompt you to install it if missing
+- **Administrator privileges** (required for installation)
+
+**Note**: Python is **not required** - the Python backend is bundled in the installer.
+
+#### Installation Steps
+
+1. **Download the installer**
+   - Obtain `ChatAppSetup.exe` from the distribution source
+
+2. **Run the installer**
+   - Right-click `ChatAppSetup.exe` and select "Run as administrator"
+   - If Windows SmartScreen appears:
+     - Click "More info"
+     - Click "Run anyway" (the installer is unsigned, which triggers this warning)
+
+3. **Follow the installation wizard**
+   - Accept the default installation location: `C:\Program Files\AI Chat Assistant`
+   - Or choose a custom location if preferred
+   - Optionally select "Create desktop shortcut" or "Create Start Menu shortcut"
+   - Click "Install" and wait for installation to complete
+
+4. **Launch the application**
+   - From the Start Menu: Search for "AI Chat Assistant"
+   - From Desktop: Double-click the shortcut (if created during installation)
+   - The application will launch and connect to the AI backend automatically
+
+#### Troubleshooting Installation Issues
+
+**"Corrupted file" or "Unknown publisher" warning**
+- This is expected for unsigned installers
+- Solution: Right-click → Run as administrator, then click "More info" → "Run anyway"
+
+**"This application requires .NET 8 Runtime"**
+- Download and install .NET 8 Desktop Runtime from: https://dotnet.microsoft.com/download/dotnet/8.0
+- After installing, run `ChatAppSetup.exe` again
+
+**Application fails to start after installation**
+- Check that .NET 8 Runtime is installed correctly
+- Verify the installation location contains `App.exe` and `backend/chat_backend.exe`
+- Try running `App.exe` directly from the installation directory
+
+**"Initialization error" on first launch**
+- If using a development build without embedded API key, ensure the backend has the necessary configuration
+- For production builds, the API key should be embedded and no additional setup is needed
+
+#### Uninstalling
+
+To uninstall the application:
+
+1. Open **Settings** → **Apps** → **Installed apps**
+2. Search for "AI Chat Assistant"
+3. Click the three dots (...) → **Uninstall**
+4. Or use **Control Panel** → **Programs and Features** → **AI Chat Assistant** → **Uninstall**
+
+The uninstaller will remove all application files, including the Python backend executable.
+
+---
+
 ## Troubleshooting
 
 ### Python DLL Not Found
