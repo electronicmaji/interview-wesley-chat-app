@@ -72,11 +72,13 @@ interview-wesley-chat-app/
 
 **Key Features**:
 - Real-time message streaming
-- Markdown rendering for AI responses
+- Markdown rendering for AI responses (using `MarkdownTextBlock`)
+- Theme-aware text and background colors (dark/light mode support)
 - Thinking indicator display
 - Auto-scroll to latest message
 - Keyboard shortcuts (Enter to send, Shift+Enter for newline)
 - Error handling and display
+- Periodic timers to maintain correct colors during dynamic content updates
 
 ### Controls/ - Reusable UI Controls
 
@@ -189,6 +191,10 @@ interview-wesley-chat-app/
 #### `Styles.xaml`
 **Purpose**: Application-wide styles
 
+**Key Styles**:
+- `AIMessageTextBrush`: White `SolidColorBrush` for AI message text
+- Default style for `MarkdownTextBlock`: Sets `Foreground` to white and `Background` to transparent, preventing theme overrides
+
 ### Properties/ - Application Properties
 
 #### `launchSettings.json`
@@ -214,9 +220,10 @@ interview-wesley-chat-app/
 - Window lifecycle management
 
 **Key Methods**:
-- `CustomizeTitleBar()`: Sets title bar colors to match body
+- `CustomizeTitleBar()`: Sets title bar colors to match current theme (dark/light)
+- `UISettings_ColorValuesChanged()`: Event handler that updates title bar when system theme changes
 - `SetWindowIcon()`: Sets application icon from Assets folder
-- `FindProjectRoot()`: Helper to find project root directory
+- `MainWindow_Closing()`: Ensures cleanup when window closes
 
 #### `App.csproj`
 **Purpose**: .NET project configuration file
@@ -402,16 +409,17 @@ ANTHROPIC_API_KEY=sk-ant-...
 ## File Size and Complexity
 
 ### Largest Files (by lines of code)
-1. `App/Services/PythonBridge.cs` - ~609 lines (HTTP client service)
-2. `App/Pages/ChatPage.xaml.cs` - ~413 lines (Main UI logic)
+1. `App/Pages/ChatPage.xaml.cs` - ~1266 lines (Main UI logic, markdown rendering, theme fixes)
+2. `App/Services/PythonBridge.cs` - ~609 lines (HTTP client service)
 3. `backend/api.py` - ~232 lines (Core API logic)
 4. `backend/http_server.py` - ~119 lines (Flask server)
-5. `App/MainWindow.xaml.cs` - ~120 lines (Window management)
+5. `App/MainWindow.xaml.cs` - ~134 lines (Window management, theme handling)
 
 ### Most Complex Components
 1. **PythonBridge.cs**: Path resolution, process management, HTTP communication
-2. **ChatPage.xaml.cs**: Streaming UI updates, message rendering, error handling
+2. **ChatPage.xaml.cs**: Streaming UI updates, message rendering, error handling, theme-aware color management, visual tree traversal
 3. **api.py**: Streaming architecture, queue management, Anthropic integration
+4. **MainWindow.xaml.cs**: Theme change detection, title bar customization
 
 ## Key File Relationships
 
@@ -483,12 +491,18 @@ StreamChunk (Model)
 
 ## Future File Additions
 
+### Recent Additions (Implemented)
+- `installer/output/ChatAppSetup.exe` - Windows installer executable (Inno Setup)
+- `installer/build_installer.ps1` - Automated installer build script
+- Theme-aware title bar customization with system theme change detection
+- Default `MarkdownTextBlock` style in `Styles.xaml` for consistent theming
+- Periodic timer system for maintaining correct colors during dynamic content updates
+
 ### Planned (Not Yet Implemented)
 - `App/Pages/SettingsPage.xaml` - Settings UI
 - `App/Services/SettingsService.cs` - Settings management
 - `backend/database.py` - Conversation persistence
 - `App/Models/Conversation.cs` - Conversation model
-- `installer/output/ChatAppSetup.exe` - Installer executable
 
 ### Potential Enhancements
 - `App/Controls/CodeBlock.xaml` - Syntax-highlighted code blocks

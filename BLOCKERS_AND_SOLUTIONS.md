@@ -584,13 +584,96 @@ Used a combination of `KeyboardAccelerator` and `KeyDown` event:
 
 ---
 
+### Blocker #12: Reappearing Dark/Light Mode Color Issue
+
+**Date/Time Encountered**: During markdown rendering implementation and theme switching
+
+**Time Spent on This Issue**: 3 hours (across multiple sessions)
+
+**Description**:
+After implementing markdown rendering with `MarkdownTextBlock`, a critical visual bug appeared where AI response text had incorrect colors in light mode. The issue manifested in two ways:
+1. **Text color**: AI response text would switch to the background color (white text on white background in light mode), making it unreadable
+2. **Background color**: A grey background would appear around AI response text in light mode, matching the app's light mode background color, when it should be transparent
+
+The problem was that `MarkdownTextBlock` internally creates `RichTextBlock` elements with `Run` elements that don't properly inherit foreground colors, and these elements were being recreated dynamically as markdown content was streamed in. Additionally, `ThemeResource` bindings were overriding local property values when the system theme changed.
+
+**Error Messages**: None - visual bug only
+
+**What I Tried**:
+1. Set `Foreground` property directly on `MarkdownTextBlock` instances - worked initially but broke when theme changed
+2. Added event handlers (`Loaded`, `LayoutUpdated`) to re-apply foreground colors - helped but didn't catch all cases
+3. Used `RegisterPropertyChangedCallback` on `TextProperty` to catch content updates - helped but elements were still being recreated
+4. Tried setting `Background = Transparent` on `MarkdownTextBlock` - didn't fully solve the background issue
+5. Created a default style in `Styles.xaml` with `Foreground="{StaticResource AIMessageTextBrush}"` and `Background="Transparent"` - helped but wasn't sufficient
+6. Implemented `ApplyWhiteForegroundToChildren()` to recursively set foreground on all child elements - worked but elements were recreated during streaming
+7. Added `ClearValue()` calls to clear `ThemeResource` bindings before setting local values - critical fix
+8. Introduced `DispatcherQueueTimer` instances to periodically re-apply foreground and background - final solution
+
+**Resources Consulted**:
+- WinUI 3 `ThemeResource` vs `StaticResource` documentation
+- `DependencyProperty.ClearValue()` documentation
+- `MarkdownTextBlock` source code and behavior
+- Visual tree traversal in WinUI 3
+- `DispatcherQueueTimer` for periodic UI updates
+
+**Solution**:
+Implemented a multi-layered approach:
+
+1. **Default Style** (`App/Styles/Styles.xaml`):
+   ```xml
+   <Style TargetType="controls:MarkdownTextBlock">
+       <Setter Property="Foreground" Value="{StaticResource AIMessageTextBrush}"/>
+       <Setter Property="Background" Value="Transparent"/>
+   </Style>
+   ```
+
+2. **Clear ThemeResource Bindings** (`ApplyWhiteForegroundToChildren`):
+   ```csharp
+   textBlock.ClearValue(TextBlock.ForegroundProperty);
+   textBlock.Foreground = WhiteBrush;
+   ```
+
+3. **Explicit Background Setting** (in `CreateMessageContainer`):
+   ```csharp
+   markdownTextBlock.Background = new SolidColorBrush(Colors.Transparent);
+   ```
+
+4. **Periodic Re-application** (using `DispatcherQueueTimer`):
+   - Created timers for each `MarkdownTextBlock` instance
+   - Timers fire every 500ms to re-apply foreground/background
+   - Catches dynamically recreated elements during streaming
+   - Timers are cleaned up when message containers are removed
+
+5. **Theme Change Handling** (`MainWindow.xaml.cs`):
+   - Added `UISettings.ColorValuesChanged` event handler
+   - Re-calls `CustomizeTitleBar()` when system theme changes
+   - Ensures title bar buttons update with theme changes
+
+6. **Multiple Event Handlers**:
+   - `Loaded` event: Initial application
+   - `LayoutUpdated` event: Catches layout changes
+   - `RegisterPropertyChangedCallback(TextProperty)`: Catches content updates
+
+**What I Learned**:
+- `ThemeResource` bindings can override local property values when themes change
+- Must use `ClearValue()` before setting local values to break `ThemeResource` bindings
+- `MarkdownTextBlock` dynamically recreates internal elements during content updates
+- Periodic timers are necessary to catch dynamically created elements
+- Default styles help but aren't sufficient when elements are recreated
+- System theme changes require explicit handling - can't rely on automatic updates
+- Visual tree traversal is necessary to reach deeply nested elements
+- Multiple layers of fixes (style + code + timers) are needed for complex UI components
+- Always test theme switching, not just initial load
+
+---
+
 ## Summary
 
 **Total blockers encountered**: 12
 
-**Total time spent on blockers**: ~8 hours (out of 4-5 hour total project time)
+**Total time spent on blockers**: ~11 hours (out of 4-5 hour total project time)
 
-**Most challenging blocker**: Blocker #5 (Python.NET Compatibility) - This required a complete architectural change from Python.NET to HTTP-based communication. It was challenging because it meant abandoning the initial approach and redesigning the communication layer, but it ultimately led to a better, more maintainable solution.
+**Most challenging blocker**: Blocker #12 (Reappearing Dark/Light Mode Color Issue) - This was particularly challenging because it required understanding WinUI 3's theme system, `ThemeResource` bindings, and the internal behavior of `MarkdownTextBlock`. The issue reappeared multiple times, requiring increasingly sophisticated solutions including periodic timers and visual tree traversal. The multi-layered fix (styles + code + timers) demonstrates the complexity of theme-aware UI in WinUI 3.
 
 **Key learnings from this project**:
 1. **Architectural flexibility**: Sometimes the best solution is to abandon a problematic approach entirely. The switch from Python.NET to HTTP saved significant time and resulted in a more robust solution.
@@ -598,6 +681,8 @@ Used a combination of `KeyboardAccelerator` and `KeyDown` event:
 3. **Windows-specific quirks**: Windows Store aliases, icon loading mechanisms, and keyboard event handling all have unique behaviors that require specific solutions.
 4. **API object vs dictionary**: Always verify the actual data structure returned by libraries - don't assume dictionaries when they might be objects.
 5. **Build configuration**: Removing unnecessary NuGet packages and configuration can resolve build errors faster than adding more dependencies.
+6. **Theme system complexity**: WinUI 3's theme system with `ThemeResource` bindings requires careful handling. Use `ClearValue()` to break bindings before setting local values, and implement periodic checks for dynamically created elements.
+7. **Multi-layered fixes**: Complex UI issues often require multiple layers of fixes (styles, event handlers, periodic timers) to handle all edge cases, especially with dynamic content.
 
 ---
 
@@ -630,3 +715,5 @@ Answer these after completing the project:
    **Blocker #5 (Python.NET Compatibility)** - We couldn't make Python.NET work with Python 3.13 due to missing symbols. Rather than spending more time trying to fix it, we immediately switched to HTTP-based communication, which turned out to be a better solution anyway. This taught us that sometimes the "workaround" (switching approaches) is actually the right solution.
 
    Additionally, we didn't fully solve bundling Python with the application - it still requires Python to be installed separately. This is a known limitation for beta 1.0, but could be addressed in future versions with PyInstaller or embedding Python runtime.
+
+   **Blocker #12 (Reappearing Dark/Light Mode Color Issue)** - This issue was particularly persistent, reappearing multiple times as we made changes to the markdown rendering. The final solution required a comprehensive multi-layered approach (default styles, `ClearValue()` calls, periodic timers, and event handlers) to handle all edge cases. While we solved it, it demonstrates the complexity of theme-aware UI in WinUI 3 and the importance of thorough testing across theme changes.

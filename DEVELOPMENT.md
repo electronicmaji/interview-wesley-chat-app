@@ -511,9 +511,36 @@ if (message.Role == MessageRole.Assistant)
     {
         Text = message.Content,
         Foreground = new SolidColorBrush(Colors.White),
+        Background = new SolidColorBrush(Colors.Transparent),
         TextWrapping = TextWrapping.Wrap,
         IsTextSelectionEnabled = true
     };
+    
+    // Set up event handlers and periodic timer for theme fixes
+    markdownText.Loaded += (s, e) => ApplyWhiteForegroundToChildren(markdownText);
+    markdownText.LayoutUpdated += (s, e) => ApplyWhiteForegroundToChildren(markdownText);
+    markdownText.RegisterPropertyChangedCallback(MarkdownTextBlock.TextProperty, (s, dp) => 
+    {
+        s.ClearValue(MarkdownTextBlock.ForegroundProperty);
+        s.ClearValue(MarkdownTextBlock.BackgroundProperty);
+        s.Foreground = WhiteBrush;
+        s.Background = new SolidColorBrush(Colors.Transparent);
+        ApplyWhiteForegroundToChildren(s);
+    });
+    
+    // Periodic timer to catch dynamically recreated elements
+    var timer = _dispatcherQueue.CreateTimer();
+    timer.Interval = TimeSpan.FromMilliseconds(500);
+    timer.Tick += (s, e) => {
+        s.ClearValue(MarkdownTextBlock.ForegroundProperty);
+        s.ClearValue(MarkdownTextBlock.BackgroundProperty);
+        s.Foreground = WhiteBrush;
+        s.Background = new SolidColorBrush(Colors.Transparent);
+        ApplyWhiteForegroundToChildren(markdownText);
+    };
+    timer.Start();
+    _markdownTimers[markdownText] = timer;
+    
     stackPanel.Children.Add(markdownText);
 }
 ```
@@ -523,10 +550,147 @@ if (message.Role == MessageRole.Assistant)
 - Bold, italic, links
 - Lists and headers
 - Text selection enabled
+- Theme-aware colors (white text, transparent background)
+- Handles dynamic content recreation during streaming
 
-## Phase 7: Polish and Testing
+## Phase 7: Theme and Color Fixes
 
-### 7.1 Error Handling Improvements
+### 7.1 Default MarkdownTextBlock Style
+
+**File**: `App/Styles/Styles.xaml`
+
+**Implementation**:
+```xml
+<!-- Explicit white brush that won't be overridden by theme -->
+<SolidColorBrush x:Key="AIMessageTextBrush" Color="White"/>
+
+<!-- Default style for ALL MarkdownTextBlocks -->
+<Style TargetType="controls:MarkdownTextBlock">
+    <Setter Property="Foreground" Value="{StaticResource AIMessageTextBrush}"/>
+    <Setter Property="Background" Value="Transparent"/>
+</Style>
+```
+
+**Purpose**: Ensures all `MarkdownTextBlock` instances use white foreground and transparent background by default, preventing theme overrides.
+
+### 7.2 Visual Tree Traversal for Color Fixes
+
+**File**: `App/Pages/ChatPage.xaml.cs`
+
+**Method**: `ApplyWhiteForegroundToChildren(DependencyObject parent)`
+
+**Implementation**:
+- Recursively traverses visual tree of `MarkdownTextBlock`
+- Finds all `TextBlock`, `RichTextBlock`, `Run`, and `Span` elements
+- Uses `ClearValue()` to break `ThemeResource` bindings
+- Sets local `Foreground` property to white brush
+- Handles nested elements in `Paragraph` and `Span` collections
+
+**Key Code**:
+```csharp
+private void ApplyWhiteForegroundToChildren(DependencyObject parent)
+{
+    int childCount = VisualTreeHelper.GetChildrenCount(parent);
+    for (int i = 0; i < childCount; i++)
+    {
+        var child = VisualTreeHelper.GetChild(parent, i);
+        
+        if (child is TextBlock textBlock)
+        {
+            textBlock.ClearValue(TextBlock.ForegroundProperty);
+            textBlock.Foreground = WhiteBrush;
+        }
+        else if (child is RichTextBlock richTextBlock)
+        {
+            richTextBlock.ClearValue(RichTextBlock.ForegroundProperty);
+            richTextBlock.Foreground = WhiteBrush;
+            // Also handle Run elements in Paragraphs
+        }
+        
+        ApplyWhiteForegroundToChildren(child); // Recursive
+    }
+}
+```
+
+**Purpose**: Ensures all internal elements of `MarkdownTextBlock` use white text, even when dynamically recreated during streaming.
+
+### 7.3 Periodic Timer System
+
+**File**: `App/Pages/ChatPage.xaml.cs`
+
+**Implementation**:
+- Created `_markdownTimers` dictionary to track timers per `MarkdownTextBlock`
+- Each timer fires every 500ms
+- Re-applies foreground and background colors
+- Clears `ThemeResource` bindings before setting values
+- Timers are cleaned up when message containers are removed
+
+**Purpose**: Catches dynamically recreated elements that aren't caught by event handlers.
+
+### 7.4 System Theme Change Detection
+
+**File**: `App/MainWindow.xaml.cs`
+
+**Implementation**:
+```csharp
+var uiSettings = new UISettings();
+uiSettings.ColorValuesChanged += UISettings_ColorValuesChanged;
+
+private void UISettings_ColorValuesChanged(UISettings sender, object args)
+{
+    this.DispatcherQueue.TryEnqueue(() =>
+    {
+        CustomizeTitleBar();
+    });
+}
+```
+
+**Purpose**: Updates title bar colors when system theme changes (dark ↔ light mode).
+
+**Enhanced `CustomizeTitleBar()`**:
+- Detects current theme using `Application.Current.RequestedTheme`
+- Sets different colors for dark and light themes
+- Updates all title bar button states (normal, hover, pressed, inactive)
+
+## Phase 8: Installer and Deployment
+
+### 8.1 Windows Installer Creation
+
+**Files Created**:
+- `installer/setup.iss` - Inno Setup script
+- `installer/build_installer.ps1` - Build automation script
+
+**Inno Setup Script** (`setup.iss`):
+- Packages WinUI application executable
+- Packages Python backend executable (`chat_backend.exe`)
+- Creates Start Menu shortcuts
+- Sets up uninstaller
+- Outputs to `installer/output/ChatAppSetup.exe`
+
+**Build Script** (`build_installer.ps1`):
+- Cleans output directory
+- Builds Python backend with PyInstaller
+- Builds WinUI application in Release mode
+- Runs Inno Setup compiler
+- Outputs installer to `installer/output/`
+
+**Key Features**:
+- Automated build process
+- Includes all dependencies
+- Creates proper Windows installer
+- Handles both Debug and Release builds
+
+### 8.2 HTTP Timeout Fix
+
+**File**: `App/Services/PythonBridge.cs`
+
+**Change**: Increased `HttpClient` timeout from 30 seconds to 5 minutes
+
+**Purpose**: Prevents timeouts on long-running AI responses, especially on slower internet connections.
+
+## Phase 9: Polish and Testing
+
+### 9.1 Error Handling Improvements
 
 **Frontend Error Handling**:
 - Try-catch blocks around all async operations
@@ -540,7 +704,7 @@ if (message.Role == MessageRole.Assistant)
 - Traceback logging for debugging
 - Validation for empty messages
 
-### 7.2 Path Resolution
+### 9.2 Path Resolution
 
 **Backend Directory Finding**:
 - Searches current directory
@@ -593,7 +757,7 @@ private bool ValidatePythonExecutable(string path)
 }
 ```
 
-### 7.3 Build Configuration Fixes
+### 9.3 Build Configuration Fixes
 
 **Issues Fixed**:
 1. **RuntimeIdentifier Error**: Removed `win10-x64` RID (not needed)
@@ -603,7 +767,7 @@ private bool ValidatePythonExecutable(string path)
 5. **Namespace Errors**: Fixed `Colors`, `Color`, `KeyModifiers` namespaces
 6. **Nullable Reference Types**: Added `#nullable enable` directives
 
-### 7.4 Icon File Generation
+### 9.4 Icon File Generation
 
 **Process**:
 1. Created SVG design (`chat-icon.svg`)
@@ -640,6 +804,9 @@ private bool ValidatePythonExecutable(string path)
 3. **Code Organization**: Clear separation of concerns
 4. **Type Safety**: Proper use of nullable reference types
 5. **Resource Management**: Proper disposal of processes and HTTP clients
+6. **Theme Management**: Multi-layered approach (styles, event handlers, periodic timers) for theme-aware UI
+7. **Visual Tree Traversal**: Recursive methods to reach deeply nested UI elements
+8. **System Integration**: Proper handling of system theme changes
 
 ## Build and Deployment
 
@@ -676,6 +843,13 @@ dotnet build App/App.csproj -c Release
 - [x] Error handling works
 - [x] Icon displays correctly
 - [x] Title bar matches theme
+- [x] Theme switching works (dark ↔ light mode)
+- [x] AI message text remains white in both themes
+- [x] AI message background remains transparent in both themes
+- [x] Title bar buttons update with theme changes
+- [x] Long-running responses don't timeout
+- [x] Installer builds successfully
+- [x] Installer includes all necessary components
 
 ## Beta 1.0 Release
 
@@ -690,6 +864,10 @@ dotnet build App/App.csproj -c Release
 - ✅ Keyboard shortcuts
 - ✅ Error handling
 - ✅ Multi-line input support
+- ✅ Theme-aware UI (dark/light mode support)
+- ✅ System theme change detection
+- ✅ Windows installer (Inno Setup)
+- ✅ Long timeout support for slow connections
 
 **Known Limitations**:
 - Requires Python installed (not bundled)
@@ -703,3 +881,5 @@ dotnet build App/App.csproj -c Release
 - Conversation history persistence
 - Multiple conversation threads
 - Settings panel
+- Improved markdown rendering (tables, images, advanced formatting)
+- Code syntax highlighting improvements
