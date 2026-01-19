@@ -192,7 +192,6 @@ namespace ChatApp.Pages
             }
         }
         
-        
         private async Task AnimateFadeIn(FrameworkElement element)
         {
             System.Diagnostics.Debug.WriteLine($"[FadeIn] Animating element: {element.GetType().Name}, Current Opacity: {element.Opacity}");
@@ -233,7 +232,6 @@ namespace ChatApp.Pages
             System.Diagnostics.Debug.WriteLine($"[FadeIn] Animation started: 0.5 -> 1.0");
         }
         
-
         private async Task AnimateTextWordByWord(TextBlock textBlock, string? targetText = null)
         {
             // Use targetText if provided (to avoid reading from TextBlock that may be cleared)
