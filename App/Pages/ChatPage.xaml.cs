@@ -36,6 +36,18 @@ namespace ChatApp.Pages
         private static readonly SolidColorBrush WhiteBrush = new SolidColorBrush(Colors.White);
         // Periodic timers to re-apply white foreground to MarkdownTextBlocks (catches recreated elements)
         private readonly Dictionary<MarkdownTextBlock, DispatcherQueueTimer> _markdownTimers = new Dictionary<MarkdownTextBlock, DispatcherQueueTimer>();
+        // Map MarkdownTextBlock to Message to stop timers when streaming completes
+        private readonly Dictionary<MarkdownTextBlock, Message> _markdownToMessage = new Dictionary<MarkdownTextBlock, Message>();
+        // Track last processed text for each MarkdownTextBlock to avoid unnecessary traversals
+        private readonly Dictionary<MarkdownTextBlock, string> _markdownLastText = new Dictionary<MarkdownTextBlock, string>();
+        // Track last LayoutUpdated processing time to throttle excessive calls
+        private readonly Dictionary<MarkdownTextBlock, DateTime> _markdownLastLayoutUpdate = new Dictionary<MarkdownTextBlock, DateTime>();
+        // OPTIMIZATION: Batch UI updates to prevent excessive re-rendering during streaming
+        private DateTime _lastUIUpdate = DateTime.UtcNow;
+        private const int UI_UPDATE_INTERVAL_MS = 250; // Batch updates every 250ms
+        // OPTIMIZATION: Debounce scrolling to prevent excessive scroll operations
+        private DateTime _lastScrollUpdate = DateTime.UtcNow;
+        private const int SCROLL_DEBOUNCE_MS = 300; // Only scroll every 300ms
 
         public ChatPage()
         {
@@ -70,6 +82,9 @@ namespace ChatApp.Pages
                 timer.Stop();
             }
             _markdownTimers.Clear();
+            _markdownToMessage.Clear();
+            _markdownLastText.Clear();
+            _markdownLastLayoutUpdate.Clear();
             
             // Clean up animation state dictionaries to prevent memory leaks
             _animatedWordStates.Clear();
@@ -79,11 +94,69 @@ namespace ChatApp.Pages
         }
         
         /// <summary>
-        /// Recursively applies white foreground to all TextBlocks, RichTextBlocks, and their internal Run elements.
-        /// CRITICAL: Clears ThemeResource bindings before setting local values to ensure they stick.
-        /// This is needed because MarkdownTextBlock creates internal RichTextBlocks with Run elements that don't inherit foreground.
+        /// Finds the code block Border container for a given element, if it exists.
+        /// Code blocks are typically rendered as Border elements that may have various backgrounds.
+        /// Returns the Border if found, null otherwise.
         /// </summary>
-        private void ApplyWhiteForegroundToChildren(DependencyObject parent)
+        private Border? FindCodeBlockBorder(DependencyObject element)
+        {
+            try
+            {
+                var current = element;
+                for (int i = 0; i < 15 && current != null; i++) // Check up to 15 levels up to find code block container
+                {
+                    if (current is Border border)
+                    {
+                        var bg = border.Background as SolidColorBrush;
+                        var brightness = 255.0;
+                        
+                        if (bg != null)
+                        {
+                            var color = bg.Color;
+                            brightness = (color.R + color.G + color.B) / 3.0;
+                        }
+                        
+                        // Check if this Border has characteristics of a code block
+                        // Code blocks typically have:
+                        // 1. Padding (to separate code from container edges)
+                        // 2. Rounded corners (common styling)
+                        // 3. A distinct background (light gray in light mode, dark in dark mode, or currently unset)
+                        var hasPadding = border.Padding.Left > 0 || border.Padding.Top > 0 || 
+                                        border.Padding.Right > 0 || border.Padding.Bottom > 0;
+                        var hasRoundedCorners = border.CornerRadius.TopLeft > 0 || border.CornerRadius.TopRight > 0 ||
+                                               border.CornerRadius.BottomLeft > 0 || border.CornerRadius.BottomRight > 0;
+                        
+                        // Code blocks are typically Borders with padding and/or rounded corners
+                        // In light mode, they may have a light gray background (#F5F5F5, etc.)
+                        // In dark mode, they may have a dark background
+                        // Check for: light gray backgrounds (120-240 brightness) OR dark backgrounds (< 100) OR has padding/rounded corners with a background
+                        if ((brightness >= 120 && brightness <= 240) || // Light gray (light mode code block)
+                            (brightness < 100) || // Dark background (dark mode code block)
+                            ((hasPadding || hasRoundedCorners) && bg != null && brightness != 255)) // Has padding/corners and a background
+                        {
+                            // This is likely a code block container
+                            return border;
+                        }
+                    }
+                    current = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(current);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>
+        /// Checks if a dependency object is inside a code block container.
+        /// </summary>
+        private bool IsInCodeBlock(DependencyObject element)
+        {
+            return FindCodeBlockBorder(element) != null;
+        }
+
+        /// <summary>
+        /// Sets code block backgrounds to black. Called when traversing the visual tree.
+        /// </summary>
+        private void FixCodeBlockBackgrounds(DependencyObject parent)
         {
             try
             {
@@ -92,6 +165,77 @@ namespace ChatApp.Pages
                 for (int i = 0; i < childCount; i++)
                 {
                     var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
+                    
+                    if (child is Border border)
+                    {
+                        // Check if this Border is a code block container
+                        var codeBlockBorder = FindCodeBlockBorder(border);
+                        if (codeBlockBorder != null && codeBlockBorder == border)
+                        {
+                            // This Border is a code block - set its background to black
+                            codeBlockBorder.ClearValue(Border.BackgroundProperty);
+                            codeBlockBorder.Background = new SolidColorBrush(Colors.Black);
+                            System.Diagnostics.Debug.WriteLine($"[CodeBlock] Set code block background to black");
+                        }
+                    }
+                    
+                    // Recursively check children
+                    FixCodeBlockBackgrounds(child);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[CodeBlock] Error fixing code block backgrounds: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Recursively applies white foreground to all TextBlocks, RichTextBlocks, and their internal Run elements.
+        /// CRITICAL: Clears ThemeResource bindings before setting local values to ensure they stick.
+        /// This is needed because MarkdownTextBlock creates internal RichTextBlocks with Run elements that don't inherit foreground.
+        /// OPTIMIZATION: Only processes if text has changed to avoid unnecessary traversals.
+        /// CODE BLOCK FIX: Sets code block backgrounds to black and skips applying white foreground to elements inside code blocks.
+        /// </summary>
+        private void ApplyWhiteForegroundToChildren(DependencyObject parent, MarkdownTextBlock? markdownBlock = null)
+        {
+            try
+            {
+                // OPTIMIZATION: Skip processing if text hasn't changed since last traversal
+                if (markdownBlock != null && _markdownLastText.TryGetValue(markdownBlock, out var lastText))
+                {
+                    if (markdownBlock.Text == lastText)
+                    {
+                        return; // Text unchanged, skip expensive traversal
+                    }
+                    _markdownLastText[markdownBlock] = markdownBlock.Text; // Update cached text
+                }
+                else if (markdownBlock != null)
+                {
+                    _markdownLastText[markdownBlock] = markdownBlock.Text ?? ""; // Cache initial text
+                }
+                
+                // CODE BLOCK FIX: Set code block backgrounds to black (works in both light and dark modes)
+                FixCodeBlockBackgrounds(parent);
+                
+                // CODE BLOCK FIX: If we're inside a code block, skip applying white foreground
+                // Code blocks need to preserve their syntax highlighting colors
+                if (IsInCodeBlock(parent))
+                {
+                    return; // Don't modify code block text styling - it has its own colors for syntax highlighting
+                }
+                
+                int childCount = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(parent);
+                
+                for (int i = 0; i < childCount; i++)
+                {
+                    var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
+                    
+                    // CODE BLOCK FIX: Check if this child is a code block container before processing
+                    if (IsInCodeBlock(child))
+                    {
+                        // Skip this branch - code blocks need to preserve their own styling
+                        continue;
+                    }
                     
                     if (child is TextBlock textBlock)
                     {
@@ -112,6 +256,7 @@ namespace ChatApp.Pages
                         
                         // CRITICAL: Also set foreground on all Run elements inside RichTextBlock.Blocks
                         // These are the actual text elements that display, and they don't inherit from RichTextBlock.Foreground
+                        // CODE BLOCK FIX: Only modify Run elements if they're not in a code block
                         foreach (var block in richTextBlock.Blocks)
                         {
                             if (block is Paragraph paragraph)
@@ -120,10 +265,14 @@ namespace ChatApp.Pages
                                 {
                                     if (inline is Run run)
                                     {
-                                        // CRITICAL: Clear ThemeResource binding first, then set local value
-                                        run.ClearValue(Run.ForegroundProperty);
-                                        run.Foreground = WhiteBrush;
-                                        System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Found Run in Paragraph, cleared binding and set Foreground to White. Text: {run.Text?.Substring(0, Math.Min(20, run.Text?.Length ?? 0))}...");
+                                        // CODE BLOCK FIX: Skip if this Run is in a code block (preserve syntax highlighting)
+                                        if (!IsInCodeBlock(run))
+                                        {
+                                            // CRITICAL: Clear ThemeResource binding first, then set local value
+                                            run.ClearValue(Run.ForegroundProperty);
+                                            run.Foreground = WhiteBrush;
+                                            System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Found Run in Paragraph, cleared binding and set Foreground to White. Text: {run.Text?.Substring(0, Math.Min(20, run.Text?.Length ?? 0))}...");
+                                        }
                                     }
                                     else if (inline is Span span)
                                     {
@@ -132,9 +281,13 @@ namespace ChatApp.Pages
                                         {
                                             if (spanInline is Run spanRun)
                                             {
-                                                spanRun.ClearValue(Run.ForegroundProperty);
-                                                spanRun.Foreground = WhiteBrush;
-                                                System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Found Run in Span, cleared binding and set Foreground to White");
+                                                // CODE BLOCK FIX: Skip if this Run is in a code block
+                                                if (!IsInCodeBlock(spanRun))
+                                                {
+                                                    spanRun.ClearValue(Run.ForegroundProperty);
+                                                    spanRun.Foreground = WhiteBrush;
+                                                    System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Found Run in Span, cleared binding and set Foreground to White");
+                                                }
                                             }
                                         }
                                     }
@@ -144,7 +297,7 @@ namespace ChatApp.Pages
                     }
                     
                     // Recursively check children
-                    ApplyWhiteForegroundToChildren(child);
+                    ApplyWhiteForegroundToChildren(child, markdownBlock);
                 }
             }
             catch (Exception ex)
@@ -555,9 +708,61 @@ namespace ChatApp.Pages
 
                         if (chunks.Count > 0)
                         {
+                            // Accumulate chunks in message model immediately (outside UI thread)
+                            foreach (var chunk in chunks)
+                            {
+                                if (chunk.Type == "thinking")
+                                {
+                                    message.Thinking += chunk.Text;
+                                }
+                                else if (chunk.Type == "text")
+                                {
+                                    message.Content += chunk.Text;
+                                }
+                                else if (chunk.Type == "error")
+                                {
+                                    dispatcher.TryEnqueue(() => ShowError(chunk.Message));
+                                    return;
+                                }
+                            }
+                            
+                            // OPTIMIZATION: Batch UI updates - only update every 250ms to prevent excessive re-rendering
+                            var now = DateTime.UtcNow;
+                            var timeSinceLastUpdate = (now - _lastUIUpdate).TotalMilliseconds;
+                            
+                            if (timeSinceLastUpdate >= UI_UPDATE_INTERVAL_MS || complete)
+                            {
+                                _lastUIUpdate = now;
+                                
+                                dispatcher.TryEnqueue(() =>
+                                {
+                                    UpdateMessageUI(message, container);
+                                    
+                                    // OPTIMIZATION: Debounce scrolling - only scroll every 300ms to prevent excessive scroll operations
+                                    var scrollTimeSinceUpdate = (DateTime.UtcNow - _lastScrollUpdate).TotalMilliseconds;
+                                    if (scrollTimeSinceUpdate >= SCROLL_DEBOUNCE_MS || complete)
+                                    {
+                                        _lastScrollUpdate = DateTime.UtcNow;
+                                        ScrollToBottom();
+                                    }
+                                });
+                            }
+                        }
+
+                        if (complete)
+                        {
+                            // Final update - ensure UI is fully updated
                             dispatcher.TryEnqueue(() =>
                             {
-                                foreach (var chunk in chunks)
+                                UpdateMessageUI(message, container);
+                                ScrollToBottom();
+                            });
+                            
+                            // Check for any remaining chunks
+                            var finalChunks = await _pythonBridge.PollStreamingChunksAsync();
+                            if (finalChunks.Count > 0)
+                            {
+                                foreach (var chunk in finalChunks)
                                 {
                                     if (chunk.Type == "thinking")
                                     {
@@ -567,37 +772,9 @@ namespace ChatApp.Pages
                                     {
                                         message.Content += chunk.Text;
                                     }
-                                    else if (chunk.Type == "error")
-                                    {
-                                        ShowError(chunk.Message);
-                                        return;
-                                    }
                                 }
-                                
-                                UpdateMessageUI(message, container);
-                                ScrollToBottom();
-                            });
-                        }
-
-                        if (complete)
-                        {
-                            // Check for any remaining chunks
-                            var finalChunks = await _pythonBridge.PollStreamingChunksAsync();
-                            if (finalChunks.Count > 0)
-                            {
                                 dispatcher.TryEnqueue(() =>
                                 {
-                                    foreach (var chunk in finalChunks)
-                                    {
-                                        if (chunk.Type == "thinking")
-                                        {
-                                            message.Thinking += chunk.Text;
-                                        }
-                                        else if (chunk.Type == "text")
-                                        {
-                                            message.Content += chunk.Text;
-                                        }
-                                    }
                                     UpdateMessageUI(message, container);
                                     ScrollToBottom();
                                 });
@@ -616,7 +793,8 @@ namespace ChatApp.Pages
                             break;
                         }
 
-                        await Task.Delay(100); // Poll interval
+                        // OPTIMIZATION: Increased polling interval from 100ms to 150ms for better performance
+                        await Task.Delay(150);
                     }
                     catch (Exception ex)
                     {
@@ -790,6 +968,9 @@ namespace ChatApp.Pages
                         IsTextSelectionEnabled = true
                     };
                     
+                    // Map this MarkdownTextBlock to the message for stopping timers when streaming completes
+                    _markdownToMessage[contentMarkdown] = message;
+                    
                     // Force white foreground after control loads (backup in case style doesn't apply)
                     contentMarkdown.Loaded += (s, e) =>
                     {
@@ -799,7 +980,7 @@ namespace ChatApp.Pages
                             block.ClearValue(MarkdownTextBlock.ForegroundProperty);
                             block.Foreground = WhiteBrush;
                             System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Loaded - Cleared binding and set Foreground to White");
-                            ApplyWhiteForegroundToChildren(block);
+                            ApplyWhiteForegroundToChildren(block, block);
                         }
                     };
                     
@@ -817,44 +998,77 @@ namespace ChatApp.Pages
                                 block.Foreground = WhiteBrush;
                                 block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                 block.Background = new SolidColorBrush(Colors.Transparent);
-                                ApplyWhiteForegroundToChildren(block);
+                                ApplyWhiteForegroundToChildren(block, block);
                                 System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Text changed - Cleared bindings and re-applied white foreground, transparent background");
                             });
                         }
                     });
                     
-                    // Also handle LayoutUpdated to catch theme changes
+                    // Also handle LayoutUpdated to catch theme changes (THROTTLED to prevent excessive calls)
                     contentMarkdown.LayoutUpdated += (s, e) =>
                     {
                         if (s is MarkdownTextBlock block)
                         {
+                            // OPTIMIZATION: Throttle LayoutUpdated - only process if 500ms has passed since last update
+                            var now = DateTime.UtcNow;
+                            if (_markdownLastLayoutUpdate.TryGetValue(block, out var lastUpdate))
+                            {
+                                if ((now - lastUpdate).TotalMilliseconds < 500)
+                                {
+                                    return; // Skip if less than 500ms has passed
+                                }
+                            }
+                            _markdownLastLayoutUpdate[block] = now;
+                            
                             block.ClearValue(MarkdownTextBlock.ForegroundProperty);
                             block.Foreground = WhiteBrush;
                             block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                             block.Background = new SolidColorBrush(Colors.Transparent);
-                            ApplyWhiteForegroundToChildren(block);
+                            ApplyWhiteForegroundToChildren(block, block);
                         }
                     };
                     
                     // Set up periodic timer to re-apply white foreground and transparent background (catches elements recreated during streaming)
+                    // OPTIMIZATION: Increased interval from 100ms to 500ms and only runs during streaming
+                    // OPTIMIZATION: For content longer than 5000 characters, disable timer entirely to prevent crashes
                     var timer = _dispatcherQueue?.CreateTimer();
                     if (timer != null)
                     {
-                        timer.Interval = TimeSpan.FromMilliseconds(100); // Check every 100ms
-                        timer.IsRepeating = true;
-                        timer.Tick += (s, e) =>
+                        bool isLongContent = message.Content?.Length > 5000;
+                        
+                        if (!isLongContent)
                         {
-                            if (contentMarkdown != null)
+                            timer.Interval = TimeSpan.FromMilliseconds(500); // OPTIMIZED: Check every 500ms (was 100ms)
+                            timer.IsRepeating = true;
+                            timer.Tick += (s, e) =>
                             {
-                                contentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
-                                contentMarkdown.Foreground = WhiteBrush;
-                                contentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
-                                contentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
-                                ApplyWhiteForegroundToChildren(contentMarkdown);
-                            }
-                        };
-                        timer.Start();
-                        _markdownTimers[contentMarkdown] = timer;
+                                if (contentMarkdown != null)
+                                {
+                                    // OPTIMIZATION: Stop timer if streaming is complete
+                                    if (_markdownToMessage.TryGetValue(contentMarkdown, out var msg) && !msg.IsStreaming)
+                                    {
+                                        timer.Stop();
+                                        _markdownTimers.Remove(contentMarkdown);
+                                        _markdownToMessage.Remove(contentMarkdown);
+                                        return;
+                                    }
+                                    
+                                    contentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                    contentMarkdown.Foreground = WhiteBrush;
+                                    contentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                    contentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
+                                    ApplyWhiteForegroundToChildren(contentMarkdown, contentMarkdown);
+                                }
+                            };
+                            timer.Start();
+                            _markdownTimers[contentMarkdown] = timer;
+                        }
+                        else
+                        {
+                            // For long content, rely only on event handlers (Loaded, TextProperty, LayoutUpdated)
+                            // Don't start the periodic timer to prevent performance issues
+                            System.Diagnostics.Debug.WriteLine("[MarkdownTextBlock] Long content detected, timer disabled for performance");
+                        }
                     }
                     
                     stackPanel.Children.Add(contentMarkdown);
@@ -982,6 +1196,9 @@ namespace ChatApp.Pages
                             IsTextSelectionEnabled = true
                         };
                         
+                        // Map this MarkdownTextBlock to the message for stopping timers when streaming completes
+                        _markdownToMessage[contentMarkdown] = message;
+                        
                         // Force white foreground and transparent background after control loads (backup in case style doesn't apply)
                         contentMarkdown.Loaded += (s, e) =>
                         {
@@ -992,7 +1209,7 @@ namespace ChatApp.Pages
                                 block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                 block.Background = new SolidColorBrush(Colors.Transparent);
                                 System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Loaded - Cleared bindings and set Foreground to White, Background to Transparent");
-                                ApplyWhiteForegroundToChildren(block);
+                                ApplyWhiteForegroundToChildren(block, block);
                             }
                         };
                         
@@ -1007,7 +1224,7 @@ namespace ChatApp.Pages
                                     block.Foreground = WhiteBrush;
                                     block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                     block.Background = new SolidColorBrush(Colors.Transparent);
-                                    ApplyWhiteForegroundToChildren(block);
+                                    ApplyWhiteForegroundToChildren(block, block);
                                     System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Text changed - Cleared bindings and re-applied white foreground, transparent background");
                                 });
                             }
@@ -1017,33 +1234,66 @@ namespace ChatApp.Pages
                         {
                             if (s is MarkdownTextBlock block)
                             {
+                                // OPTIMIZATION: Throttle LayoutUpdated - only process if 500ms has passed since last update
+                                var now = DateTime.UtcNow;
+                                if (_markdownLastLayoutUpdate.TryGetValue(block, out var lastUpdate))
+                                {
+                                    if ((now - lastUpdate).TotalMilliseconds < 500)
+                                    {
+                                        return; // Skip if less than 500ms has passed
+                                    }
+                                }
+                                _markdownLastLayoutUpdate[block] = now;
+                                
                                 block.ClearValue(MarkdownTextBlock.ForegroundProperty);
                                 block.Foreground = WhiteBrush;
                                 block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                 block.Background = new SolidColorBrush(Colors.Transparent);
-                                ApplyWhiteForegroundToChildren(block);
+                                ApplyWhiteForegroundToChildren(block, block);
                             }
                         };
                         
                         // Set up periodic timer to re-apply white foreground and transparent background (catches elements recreated during streaming)
+                        // OPTIMIZATION: Increased interval from 100ms to 500ms and only runs during streaming
+                        // OPTIMIZATION: For content longer than 5000 characters, disable timer entirely to prevent crashes
                         var timer2 = _dispatcherQueue?.CreateTimer();
                         if (timer2 != null)
                         {
-                            timer2.Interval = TimeSpan.FromMilliseconds(100);
-                            timer2.IsRepeating = true;
-                            timer2.Tick += (s, e) =>
+                            bool isLongContent = message.Content?.Length > 5000;
+                            
+                            if (!isLongContent)
                             {
-                                if (contentMarkdown != null)
+                                timer2.Interval = TimeSpan.FromMilliseconds(500); // OPTIMIZED: Check every 500ms (was 100ms)
+                                timer2.IsRepeating = true;
+                                timer2.Tick += (s, e) =>
                                 {
-                                    contentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
-                                    contentMarkdown.Foreground = WhiteBrush;
-                                    contentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
-                                    contentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
-                                    ApplyWhiteForegroundToChildren(contentMarkdown);
-                                }
-                            };
-                            timer2.Start();
-                            _markdownTimers[contentMarkdown] = timer2;
+                                    if (contentMarkdown != null)
+                                    {
+                                        // OPTIMIZATION: Stop timer if streaming is complete
+                                        if (_markdownToMessage.TryGetValue(contentMarkdown, out var msg) && !msg.IsStreaming)
+                                        {
+                                            timer2.Stop();
+                                            _markdownTimers.Remove(contentMarkdown);
+                                            _markdownToMessage.Remove(contentMarkdown);
+                                            return;
+                                        }
+                                        
+                                        contentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                        contentMarkdown.Foreground = WhiteBrush;
+                                        contentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                        contentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
+                                        ApplyWhiteForegroundToChildren(contentMarkdown, contentMarkdown);
+                                    }
+                                };
+                                timer2.Start();
+                                _markdownTimers[contentMarkdown] = timer2;
+                            }
+                            else
+                            {
+                                // For long content, rely only on event handlers (Loaded, TextProperty, LayoutUpdated)
+                                // Don't start the periodic timer to prevent performance issues
+                                System.Diagnostics.Debug.WriteLine("[MarkdownTextBlock] Long content detected, timer disabled for performance");
+                            }
                         }
                         
                         stackPanel.Children.Add(contentMarkdown);
@@ -1071,7 +1321,7 @@ namespace ChatApp.Pages
                             // Defer child element fix until after MarkdownTextBlock finishes rendering
                             _dispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Normal, () =>
                             {
-                                ApplyWhiteForegroundToChildren(contentMarkdown);
+                                ApplyWhiteForegroundToChildren(contentMarkdown, contentMarkdown);
                             });
                         }
                     }
@@ -1094,6 +1344,9 @@ namespace ChatApp.Pages
                                 IsTextSelectionEnabled = true
                             };
                             
+                            // Map this MarkdownTextBlock to the message for stopping timers when streaming completes
+                            _markdownToMessage[newContentMarkdown] = message;
+                            
                             // Force white foreground and transparent background after control loads (backup in case style doesn't apply)
                             newContentMarkdown.Loaded += (s, e) =>
                             {
@@ -1104,7 +1357,7 @@ namespace ChatApp.Pages
                                     block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                     block.Background = new SolidColorBrush(Colors.Transparent);
                                     System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Loaded - Cleared bindings and set Foreground to White, Background to Transparent");
-                                    ApplyWhiteForegroundToChildren(block);
+                                    ApplyWhiteForegroundToChildren(block, block);
                                 }
                             };
                             
@@ -1119,7 +1372,7 @@ namespace ChatApp.Pages
                                         block.Foreground = WhiteBrush;
                                         block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                         block.Background = new SolidColorBrush(Colors.Transparent);
-                                        ApplyWhiteForegroundToChildren(block);
+                                        ApplyWhiteForegroundToChildren(block, block);
                                         System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Text changed - Cleared bindings and re-applied white foreground, transparent background");
                                     });
                                 }
@@ -1129,33 +1382,66 @@ namespace ChatApp.Pages
                             {
                                 if (s is MarkdownTextBlock block)
                                 {
+                                    // OPTIMIZATION: Throttle LayoutUpdated - only process if 500ms has passed since last update
+                                    var now = DateTime.UtcNow;
+                                    if (_markdownLastLayoutUpdate.TryGetValue(block, out var lastUpdate))
+                                    {
+                                        if ((now - lastUpdate).TotalMilliseconds < 500)
+                                        {
+                                            return; // Skip if less than 500ms has passed
+                                        }
+                                    }
+                                    _markdownLastLayoutUpdate[block] = now;
+                                    
                                     block.ClearValue(MarkdownTextBlock.ForegroundProperty);
                                     block.Foreground = WhiteBrush;
                                     block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                     block.Background = new SolidColorBrush(Colors.Transparent);
-                                    ApplyWhiteForegroundToChildren(block);
+                                    ApplyWhiteForegroundToChildren(block, block);
                                 }
                             };
                             
                             // Set up periodic timer to re-apply white foreground and transparent background (catches elements recreated during streaming)
+                            // OPTIMIZATION: Increased interval from 100ms to 500ms and only runs during streaming
+                            // OPTIMIZATION: For content longer than 5000 characters, disable timer entirely to prevent crashes
                             var timer3 = _dispatcherQueue?.CreateTimer();
                             if (timer3 != null)
                             {
-                                timer3.Interval = TimeSpan.FromMilliseconds(100);
-                                timer3.IsRepeating = true;
-                                timer3.Tick += (s, e) =>
+                                bool isLongContent = message.Content?.Length > 5000;
+                                
+                                if (!isLongContent)
                                 {
-                                    if (newContentMarkdown != null)
+                                    timer3.Interval = TimeSpan.FromMilliseconds(500); // OPTIMIZED: Check every 500ms (was 100ms)
+                                    timer3.IsRepeating = true;
+                                    timer3.Tick += (s, e) =>
                                     {
-                                        newContentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
-                                        newContentMarkdown.Foreground = WhiteBrush;
-                                        newContentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
-                                        newContentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
-                                        ApplyWhiteForegroundToChildren(newContentMarkdown);
-                                    }
-                                };
-                                timer3.Start();
-                                _markdownTimers[newContentMarkdown] = timer3;
+                                        if (newContentMarkdown != null)
+                                        {
+                                            // OPTIMIZATION: Stop timer if streaming is complete
+                                            if (_markdownToMessage.TryGetValue(newContentMarkdown, out var msg) && !msg.IsStreaming)
+                                            {
+                                                timer3.Stop();
+                                                _markdownTimers.Remove(newContentMarkdown);
+                                                _markdownToMessage.Remove(newContentMarkdown);
+                                                return;
+                                            }
+                                            
+                                            newContentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                            newContentMarkdown.Foreground = WhiteBrush;
+                                            newContentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                            newContentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
+                                            ApplyWhiteForegroundToChildren(newContentMarkdown, newContentMarkdown);
+                                        }
+                                    };
+                                    timer3.Start();
+                                    _markdownTimers[newContentMarkdown] = timer3;
+                                }
+                                else
+                                {
+                                    // For long content, rely only on event handlers (Loaded, TextProperty, LayoutUpdated)
+                                    // Don't start the periodic timer to prevent performance issues
+                                    System.Diagnostics.Debug.WriteLine("[MarkdownTextBlock] Long content detected, timer disabled for performance");
+                                }
                             }
                             
                             stackPanel.Children.Add(newContentMarkdown);
@@ -1177,6 +1463,9 @@ namespace ChatApp.Pages
                             IsTextSelectionEnabled = true
                         };
                         
+                        // Map this MarkdownTextBlock to the message for stopping timers when streaming completes
+                        _markdownToMessage[newContentMarkdown] = message;
+                        
                         // Force white foreground and transparent background after control loads (backup in case style doesn't apply)
                         newContentMarkdown.Loaded += (s, e) =>
                         {
@@ -1187,7 +1476,7 @@ namespace ChatApp.Pages
                                 block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                 block.Background = new SolidColorBrush(Colors.Transparent);
                                 System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Loaded - Cleared bindings and set Foreground to White, Background to Transparent");
-                                ApplyWhiteForegroundToChildren(block);
+                                ApplyWhiteForegroundToChildren(block, block);
                             }
                         };
                         
@@ -1195,33 +1484,66 @@ namespace ChatApp.Pages
                         {
                             if (s is MarkdownTextBlock block)
                             {
+                                // OPTIMIZATION: Throttle LayoutUpdated - only process if 500ms has passed since last update
+                                var now = DateTime.UtcNow;
+                                if (_markdownLastLayoutUpdate.TryGetValue(block, out var lastUpdate))
+                                {
+                                    if ((now - lastUpdate).TotalMilliseconds < 500)
+                                    {
+                                        return; // Skip if less than 500ms has passed
+                                    }
+                                }
+                                _markdownLastLayoutUpdate[block] = now;
+                                
                                 block.ClearValue(MarkdownTextBlock.ForegroundProperty);
                                 block.Foreground = WhiteBrush;
                                 block.ClearValue(MarkdownTextBlock.BackgroundProperty);
                                 block.Background = new SolidColorBrush(Colors.Transparent);
-                                ApplyWhiteForegroundToChildren(block);
+                                ApplyWhiteForegroundToChildren(block, block);
                             }
                         };
                         
                         // Set up periodic timer to re-apply white foreground and transparent background (catches elements recreated during streaming)
+                        // OPTIMIZATION: Increased interval from 100ms to 500ms and only runs during streaming
+                        // OPTIMIZATION: For content longer than 5000 characters, disable timer entirely to prevent crashes
                         var timer4 = _dispatcherQueue?.CreateTimer();
                         if (timer4 != null)
                         {
-                            timer4.Interval = TimeSpan.FromMilliseconds(100);
-                            timer4.IsRepeating = true;
-                            timer4.Tick += (s, e) =>
+                            bool isLongContent = message.Content?.Length > 5000;
+                            
+                            if (!isLongContent)
                             {
-                                if (newContentMarkdown != null)
+                                timer4.Interval = TimeSpan.FromMilliseconds(500); // OPTIMIZED: Check every 500ms (was 100ms)
+                                timer4.IsRepeating = true;
+                                timer4.Tick += (s, e) =>
                                 {
-                                    newContentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
-                                    newContentMarkdown.Foreground = WhiteBrush;
-                                    newContentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
-                                    newContentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
-                                    ApplyWhiteForegroundToChildren(newContentMarkdown);
-                                }
-                            };
-                            timer4.Start();
-                            _markdownTimers[newContentMarkdown] = timer4;
+                                    if (newContentMarkdown != null)
+                                    {
+                                        // OPTIMIZATION: Stop timer if streaming is complete
+                                        if (_markdownToMessage.TryGetValue(newContentMarkdown, out var msg) && !msg.IsStreaming)
+                                        {
+                                            timer4.Stop();
+                                            _markdownTimers.Remove(newContentMarkdown);
+                                            _markdownToMessage.Remove(newContentMarkdown);
+                                            return;
+                                        }
+                                        
+                                        newContentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                        newContentMarkdown.Foreground = WhiteBrush;
+                                        newContentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                        newContentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
+                                        ApplyWhiteForegroundToChildren(newContentMarkdown, newContentMarkdown);
+                                    }
+                                };
+                                timer4.Start();
+                                _markdownTimers[newContentMarkdown] = timer4;
+                            }
+                            else
+                            {
+                                // For long content, rely only on event handlers (Loaded, TextProperty, LayoutUpdated)
+                                // Don't start the periodic timer to prevent performance issues
+                                System.Diagnostics.Debug.WriteLine("[MarkdownTextBlock] Long content detected, timer disabled for performance");
+                            }
                         }
                         
                         stackPanel.Children.Add(newContentMarkdown);
@@ -1230,11 +1552,11 @@ namespace ChatApp.Pages
             }
         }
 
-        private async void ScrollToBottom()
+        private void ScrollToBottom()
         {
-            MessagesScrollViewer.UpdateLayout();
-            await Task.Delay(50); // Small delay for layout to complete
-            MessagesScrollViewer.ChangeView(null, MessagesScrollViewer.ScrollableHeight, null, false); // false = enable animation
+            // OPTIMIZATION: Instant scroll (no animation) to prevent performance issues
+            // Removed UpdateLayout() and async delay for better performance
+            MessagesScrollViewer.ChangeView(null, MessagesScrollViewer.ScrollableHeight, null, true); // true = disable animation (instant scroll)
         }
 
         private void ShowError(string message)
