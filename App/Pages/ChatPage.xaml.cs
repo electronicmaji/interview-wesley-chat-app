@@ -12,9 +12,11 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Text;
 using Windows.UI;
 using Windows.UI.Core;
+using ChatApp.Utilities;
 
 namespace ChatApp.Pages
 {
@@ -27,8 +29,9 @@ namespace ChatApp.Pages
         private DispatcherQueueTimer? _typingIndicatorTimer;
         private TextBlock? _typingIndicatorTextBlock;
         // Animation state tracking - cleaned up when containers are removed
-        private readonly Dictionary<TextBlock, (int wordCount, string lastText)> _animatedWordStates = new Dictionary<TextBlock, (int, string)>();
-        private readonly Dictionary<TextBlock, Task> _animationTasks = new Dictionary<TextBlock, Task>();
+        // Supports both TextBlock (for thinking) and RichTextBlock (for markdown content)
+        private readonly Dictionary<FrameworkElement, (int wordCount, string lastText)> _animatedWordStates = new Dictionary<FrameworkElement, (int, string)>();
+        private readonly Dictionary<FrameworkElement, Task> _animationTasks = new Dictionary<FrameworkElement, Task>();
 
         public ChatPage()
         {
@@ -66,25 +69,30 @@ namespace ChatApp.Pages
         
         private void CleanupAnimationStateForContainer(FrameworkElement container)
         {
-            // Clean up animation state for TextBlocks in this container
+            // Clean up animation state for TextBlocks and RichTextBlocks in this container
             if (container is Border border && border.Child is StackPanel stackPanel)
             {
                 foreach (var child in stackPanel.Children)
                 {
-                    TextBlock? textBlock = null;
+                    FrameworkElement? elementToClean = null;
+                    
                     if (child is Border childBorder && childBorder.Child is TextBlock tb1)
                     {
-                        textBlock = tb1;
+                        elementToClean = tb1;
                     }
                     else if (child is TextBlock tb2)
                     {
-                        textBlock = tb2;
+                        elementToClean = tb2;
+                    }
+                    else if (child is RichTextBlock rtb)
+                    {
+                        elementToClean = rtb;
                     }
                     
-                    if (textBlock != null)
+                    if (elementToClean != null)
                     {
-                        _animatedWordStates.Remove(textBlock);
-                        _animationTasks.Remove(textBlock);
+                        _animatedWordStates.Remove(elementToClean);
+                        _animationTasks.Remove(elementToClean);
                     }
                 }
             }
@@ -154,7 +162,8 @@ namespace ChatApp.Pages
         
         private async Task AnimateTextUpdate(FrameworkElement element, string? targetText = null)
         {
-            // For TextBlock, use word-by-word animation; for other elements, use fade-in
+            // For TextBlock (thinking), use word-by-word animation
+            // For RichTextBlock (markdown content), use progressive markdown rendering
             if (element is TextBlock textBlock)
             {
                 var textToAnimate = targetText ?? textBlock.Text;
@@ -166,11 +175,44 @@ namespace ChatApp.Pages
                     await animationTask;
                 }
             }
+            else if (element is RichTextBlock richTextBlock)
+            {
+                var textToAnimate = targetText ?? GetRichTextBlockText(richTextBlock);
+                if (!string.IsNullOrEmpty(textToAnimate))
+                {
+                    // Track animation task so we can wait for it
+                    var animationTask = AnimateMarkdownWordByWord(richTextBlock, textToAnimate);
+                    _animationTasks[richTextBlock] = animationTask;
+                    await animationTask;
+                }
+            }
             else
             {
                 // For other elements, use fade-in
                 await AnimateFadeIn(element);
             }
+        }
+        
+        /// <summary>
+        /// Gets plain text from a RichTextBlock for animation tracking purposes.
+        /// </summary>
+        private string GetRichTextBlockText(RichTextBlock richTextBlock)
+        {
+            var textBuilder = new System.Text.StringBuilder();
+            foreach (var block in richTextBlock.Blocks)
+            {
+                if (block is Paragraph paragraph)
+                {
+                    foreach (var inline in paragraph.Inlines)
+                    {
+                        if (inline is Run run)
+                        {
+                            textBuilder.Append(run.Text);
+                        }
+                    }
+                }
+            }
+            return textBuilder.ToString();
         }
         
         private async Task AnimateFadeIn(FrameworkElement element)
@@ -213,6 +255,85 @@ namespace ChatApp.Pages
             System.Diagnostics.Debug.WriteLine($"[FadeIn] Animation started: 0.5 -> 1.0");
         }
         
+        /// <summary>
+        /// Animates markdown text word-by-word in a RichTextBlock.
+        /// Simplified approach: Render markdown directly and update it as content streams in.
+        /// </summary>
+        private async Task AnimateMarkdownWordByWord(RichTextBlock richTextBlock, string? targetText = null)
+        {
+            if (string.IsNullOrEmpty(targetText))
+                return;
+
+            // For markdown, just render it directly - word-by-word animation with markdown is too complex
+            // and causes parsing issues. Instead, render the markdown immediately and let it update as content streams.
+            RenderMarkdownToRichTextBlock(richTextBlock, targetText);
+            
+            // Update tracked state
+            _animatedWordStates[richTextBlock] = (MarkdownRenderer.GetWordCount(targetText), targetText);
+        }
+
+        /// <summary>
+        /// Renders markdown into a RichTextBlock, replacing any existing content.
+        /// </summary>
+        private void RenderMarkdownToRichTextBlock(RichTextBlock richTextBlock, string markdown)
+        {
+            if (string.IsNullOrEmpty(markdown))
+            {
+                richTextBlock.Blocks.Clear();
+                return;
+            }
+
+            System.Diagnostics.Debug.WriteLine($"[ChatPage] Rendering markdown, length: {markdown.Length}");
+            
+            // Render the markdown
+            var renderedRichText = MarkdownRenderer.RenderMarkdown(markdown, Colors.White);
+            
+            // Build new blocks
+            var newBlocks = new List<Paragraph>();
+            foreach (var sourceBlock in renderedRichText.Blocks)
+            {
+                if (sourceBlock is Paragraph sourceParagraph)
+                {
+                    var newParagraph = new Paragraph();
+                    foreach (var inline in sourceParagraph.Inlines)
+                    {
+                        if (inline is Run sourceRun)
+                        {
+                            var newRun = new Run
+                            {
+                                Text = sourceRun.Text,
+                                FontWeight = sourceRun.FontWeight,
+                                FontStyle = sourceRun.FontStyle,
+                                FontSize = sourceRun.FontSize,
+                                FontFamily = sourceRun.FontFamily,
+                                Foreground = sourceRun.Foreground,
+                                TextDecorations = sourceRun.TextDecorations
+                            };
+                            newParagraph.Inlines.Add(newRun);
+                        }
+                    }
+                    if (newParagraph.Inlines.Count > 0)
+                    {
+                        newBlocks.Add(newParagraph);
+                    }
+                }
+            }
+            
+            System.Diagnostics.Debug.WriteLine($"[ChatPage] Created {newBlocks.Count} paragraphs from markdown");
+            
+            // Replace blocks
+            richTextBlock.Blocks.Clear();
+            foreach (var block in newBlocks)
+            {
+                richTextBlock.Blocks.Add(block);
+            }
+            
+            if (newBlocks.Count == 0)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ChatPage] Warning: No blocks created from markdown. Markdown preview: {markdown.Substring(0, Math.Min(100, markdown.Length))}...");
+            }
+        }
+
         private async Task AnimateTextWordByWord(TextBlock textBlock, string? targetText = null)
         {
             // Use targetText if provided (to avoid reading from TextBlock that may be cleared)
@@ -672,15 +793,17 @@ namespace ChatApp.Pages
                 }
                 else if (!string.IsNullOrEmpty(message.Content))
                 {
-                    // Use TextBlock for word-by-word animation (instead of MarkdownTextBlock)
-                    var contentText = new TextBlock
+                    // Use RichTextBlock with markdown rendering for AI content
+                    var contentRichText = new RichTextBlock
                     {
-                        Text = message.Content,
-                        Foreground = new SolidColorBrush(Colors.White),
-                        TextWrapping = TextWrapping.Wrap
+                        Name = "ContentRichTextBlock",
+                        TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                        Foreground = new SolidColorBrush(Colors.White)
                     };
                     
-                    stackPanel.Children.Add(contentText);
+                    stackPanel.Children.Add(contentRichText);
+                    // Render markdown directly
+                    RenderMarkdownToRichTextBlock(contentRichText, message.Content);
                 }
             }
             else
@@ -793,20 +916,20 @@ namespace ChatApp.Pages
                             }
                         }
                         
-                        // Add TextBlock with content (for word-by-word animation)
-                        var contentText = new TextBlock
+                        // Add RichTextBlock with markdown content
+                        var contentRichText = new RichTextBlock
                         {
-                            Text = message.Content,
-                            Foreground = new SolidColorBrush(Colors.White),
-                            TextWrapping = TextWrapping.Wrap
+                            Name = "ContentRichTextBlock",
+                            TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                            Foreground = new SolidColorBrush(Colors.White)
                         };
                         
-                        stackPanel.Children.Add(contentText);
+                        stackPanel.Children.Add(contentRichText);
                         
-                        // Animate the new content appearing with word-by-word
-                        await AnimateTextUpdate(contentText);
+                        // Render markdown directly (no animation for now to avoid parsing issues)
+                        RenderMarkdownToRichTextBlock(contentRichText, message.Content);
                     }
-                    else if (lastChild is TextBlock contentText && contentText.Name != "TypingIndicator")
+                    else if (lastChild is RichTextBlock contentRichText && contentRichText.Name == "ContentRichTextBlock")
                     {
                         // Wait for thinking animation to complete before updating content
                         TextBlock? thinkingText = null;
@@ -819,15 +942,33 @@ namespace ChatApp.Pages
                             }
                         }
                         
+                        // Get current content for comparison
+                        var currentContent = GetRichTextBlockText(contentRichText);
+                        
                         // Only update if content changed
-                        if (contentText.Text != message.Content)
+                        if (currentContent != message.Content)
                         {
-                            contentText.Text = message.Content;
-                            // Ensure foreground remains white for readability on dark background
-                            contentText.Foreground = new SolidColorBrush(Colors.White);
+                            // Update markdown rendering directly
+                            RenderMarkdownToRichTextBlock(contentRichText, message.Content);
+                        }
+                    }
+                    else if (lastChild is TextBlock legacyContentText && legacyContentText.Name != "TypingIndicator")
+                    {
+                        // Legacy support: if we still have a TextBlock for content, replace it with RichTextBlock
+                        var currentText = legacyContentText.Text;
+                        if (currentText != message.Content)
+                        {
+                            stackPanel.Children.Remove(legacyContentText);
                             
-                            // Animate text update with word-by-word
-                            await AnimateTextUpdate(contentText);
+                            var newContentRichText = new RichTextBlock
+                            {
+                                Name = "ContentRichTextBlock",
+                                TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                                Foreground = new SolidColorBrush(Colors.White)
+                            };
+                            
+                            stackPanel.Children.Add(newContentRichText);
+                            RenderMarkdownToRichTextBlock(newContentRichText, message.Content);
                         }
                     }
                 }
