@@ -65,10 +65,10 @@ namespace ChatApp.Services
             // Generate a cryptographically secure random token (32 bytes = 256 bits, base64 encoded)
             _authToken = GenerateAuthToken();
 
-            // Create HttpClient with timeout
+            // Create HttpClient with timeout (5 minutes for long-running streaming requests)
             _httpClient = new HttpClient
             {
-                Timeout = TimeSpan.FromSeconds(30),
+                Timeout = TimeSpan.FromMinutes(5),
                 BaseAddress = new Uri(BaseUrl)
             };
         }
