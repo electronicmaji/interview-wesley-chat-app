@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml;
 using ChatApp.Pages;
 using ChatApp.Utilities;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace ChatApp
 {
@@ -25,7 +26,21 @@ namespace ChatApp
             // Handle window closing to ensure cleanup
             this.AppWindow.Closing += MainWindow_Closing;
             
+            // Listen for system theme changes to update title bar colors
+            var uiSettings = new UISettings();
+            uiSettings.ColorValuesChanged += UISettings_ColorValuesChanged;
+            
             ContentFrame.Navigate(typeof(ChatPage));
+        }
+        
+        private void UISettings_ColorValuesChanged(UISettings sender, object args)
+        {
+            // Theme changed - update title bar colors
+            // Use DispatcherQueue to ensure we're on the UI thread
+            this.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal, () =>
+            {
+                CustomizeTitleBar();
+            });
         }
 
         private void MainWindow_Closing(Microsoft.UI.Windowing.AppWindow sender, Microsoft.UI.Windowing.AppWindowClosingEventArgs args)

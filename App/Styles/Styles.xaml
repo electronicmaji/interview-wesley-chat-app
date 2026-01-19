@@ -1,6 +1,15 @@
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:CommunityToolkit.WinUI.UI.Controls">
     
-    <!-- Styles can be added here as needed -->
+    <!-- Explicit white brush that won't be overridden by theme -->
+    <SolidColorBrush x:Key="AIMessageTextBrush" Color="White"/>
+    
+    <!-- Default style for ALL MarkdownTextBlocks (no key = applies automatically) -->
+    <!-- This ensures all MarkdownTextBlocks use white foreground and transparent background, preventing theme overrides -->
+    <Style TargetType="controls:MarkdownTextBlock">
+        <Setter Property="Foreground" Value="{StaticResource AIMessageTextBrush}"/>
+        <Setter Property="Background" Value="Transparent"/>
+    </Style>
 </ResourceDictionary>

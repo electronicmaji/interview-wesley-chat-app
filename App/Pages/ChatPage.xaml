@@ -16,7 +16,7 @@
                       HorizontalScrollBarVisibility="Disabled"
                       ZoomMode="Disabled">
             <StackPanel x:Name="MessagesPanel"
-                       Padding="16,16,180,16">
+                       Padding="16">
                 <!-- Messages will be added here dynamically -->
             </StackPanel>
         </ScrollViewer>

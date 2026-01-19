@@ -32,6 +32,10 @@ namespace ChatApp.Pages
         // Supports both TextBlock (for thinking) and RichTextBlock (for markdown content)
         private readonly Dictionary<FrameworkElement, (int wordCount, string lastText)> _animatedWordStates = new Dictionary<FrameworkElement, (int, string)>();
         private readonly Dictionary<FrameworkElement, Task> _animationTasks = new Dictionary<FrameworkElement, Task>();
+        // Shared white brush for all MarkdownTextBlock foreground fixes
+        private static readonly SolidColorBrush WhiteBrush = new SolidColorBrush(Colors.White);
+        // Periodic timers to re-apply white foreground to MarkdownTextBlocks (catches recreated elements)
+        private readonly Dictionary<MarkdownTextBlock, DispatcherQueueTimer> _markdownTimers = new Dictionary<MarkdownTextBlock, DispatcherQueueTimer>();
 
         public ChatPage()
         {
@@ -60,6 +64,13 @@ namespace ChatApp.Pages
             StopTypingIndicatorAnimation();
             _typingIndicatorTextBlock = null; // Clear reference on cleanup
             
+            // Stop all periodic timers for MarkdownTextBlocks
+            foreach (var timer in _markdownTimers.Values)
+            {
+                timer.Stop();
+            }
+            _markdownTimers.Clear();
+            
             // Clean up animation state dictionaries to prevent memory leaks
             _animatedWordStates.Clear();
             _animationTasks.Clear();
@@ -67,6 +78,81 @@ namespace ChatApp.Pages
             _pythonBridge?.Dispose();
         }
         
+        /// <summary>
+        /// Recursively applies white foreground to all TextBlocks, RichTextBlocks, and their internal Run elements.
+        /// CRITICAL: Clears ThemeResource bindings before setting local values to ensure they stick.
+        /// This is needed because MarkdownTextBlock creates internal RichTextBlocks with Run elements that don't inherit foreground.
+        /// </summary>
+        private void ApplyWhiteForegroundToChildren(DependencyObject parent)
+        {
+            try
+            {
+                int childCount = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(parent);
+                
+                for (int i = 0; i < childCount; i++)
+                {
+                    var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
+                    
+                    if (child is TextBlock textBlock)
+                    {
+                        // Clear any ThemeResource bindings first, then set local value
+                        textBlock.ClearValue(TextBlock.ForegroundProperty);
+                        textBlock.Foreground = WhiteBrush;
+                        System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Found TextBlock child, cleared binding and set Foreground to White");
+                    }
+                    else if (child is RichTextBlock richTextBlock)
+                    {
+                        // Note: RichTextBlock doesn't have a Background property in WinUI 3
+                        // The background issue is on MarkdownTextBlock itself, not its internal RichTextBlock
+                        
+                        // Clear binding and set foreground on RichTextBlock
+                        richTextBlock.ClearValue(RichTextBlock.ForegroundProperty);
+                        richTextBlock.Foreground = WhiteBrush;
+                        System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Found RichTextBlock child, cleared binding and set Foreground to White");
+                        
+                        // CRITICAL: Also set foreground on all Run elements inside RichTextBlock.Blocks
+                        // These are the actual text elements that display, and they don't inherit from RichTextBlock.Foreground
+                        foreach (var block in richTextBlock.Blocks)
+                        {
+                            if (block is Paragraph paragraph)
+                            {
+                                foreach (var inline in paragraph.Inlines)
+                                {
+                                    if (inline is Run run)
+                                    {
+                                        // CRITICAL: Clear ThemeResource binding first, then set local value
+                                        run.ClearValue(Run.ForegroundProperty);
+                                        run.Foreground = WhiteBrush;
+                                        System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Found Run in Paragraph, cleared binding and set Foreground to White. Text: {run.Text?.Substring(0, Math.Min(20, run.Text?.Length ?? 0))}...");
+                                    }
+                                    else if (inline is Span span)
+                                    {
+                                        // Handle nested Spans
+                                        foreach (var spanInline in span.Inlines)
+                                        {
+                                            if (spanInline is Run spanRun)
+                                            {
+                                                spanRun.ClearValue(Run.ForegroundProperty);
+                                                spanRun.Foreground = WhiteBrush;
+                                                System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Found Run in Span, cleared binding and set Foreground to White");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    
+                    // Recursively check children
+                    ApplyWhiteForegroundToChildren(child);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Error applying white foreground to children: {ex.Message}");
+            }
+        }
+
         private void CleanupAnimationStateForContainer(FrameworkElement container)
         {
             // Clean up animation state for TextBlocks and RichTextBlocks in this container
@@ -638,8 +724,9 @@ namespace ChatApp.Pages
             }
             else
             {
-                // AI assistant messages - use darker gray for better contrast in both light and dark modes
-                border.Background = new SolidColorBrush(Color.FromArgb(255, 45, 45, 45)); // Darker gray for better contrast
+                // AI assistant messages - match window background exactly to avoid visible outline
+                // ApplicationPageBackgroundThemeBrush in dark mode is #1E1E1E (30, 30, 30)
+                border.Background = new SolidColorBrush(Color.FromArgb(255, 30, 30, 30)); // #1E1E1E - matches window background
             }
 
             var stackPanel = new StackPanel();
@@ -692,14 +779,83 @@ namespace ChatApp.Pages
                 else if (!string.IsNullOrEmpty(message.Content))
                 {
                     // Use MarkdownTextBlock for AI content
+                    // Default style will apply white foreground automatically, but set explicitly as backup
                     var contentMarkdown = new MarkdownTextBlock
                     {
                         Name = "ContentMarkdownTextBlock",
                         Text = message.Content,
                         TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                        Foreground = new SolidColorBrush(Colors.White),
+                        Foreground = WhiteBrush, // Explicit - prevents theme override
+                        Background = new SolidColorBrush(Colors.Transparent), // Explicit - prevents theme-aware background
                         IsTextSelectionEnabled = true
                     };
+                    
+                    // Force white foreground after control loads (backup in case style doesn't apply)
+                    contentMarkdown.Loaded += (s, e) =>
+                    {
+                        if (s is MarkdownTextBlock block)
+                        {
+                            // CRITICAL: Clear ThemeResource binding first, then set local value
+                            block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                            block.Foreground = WhiteBrush;
+                            System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Loaded - Cleared binding and set Foreground to White");
+                            ApplyWhiteForegroundToChildren(block);
+                        }
+                    };
+                    
+                    // CRITICAL: Hook into TextChanged to re-apply white foreground and transparent background when content updates
+                    // MarkdownTextBlock recreates Run elements when Text changes, and they get ThemeResource bindings
+                    contentMarkdown.RegisterPropertyChangedCallback(MarkdownTextBlock.TextProperty, (s, dp) =>
+                    {
+                        if (s is MarkdownTextBlock block)
+                        {
+                            // Use DispatcherQueue to defer until after MarkdownTextBlock finishes rendering
+                            _dispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Normal, () =>
+                            {
+                                // Clear bindings first, then set values
+                                block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                block.Foreground = WhiteBrush;
+                                block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                block.Background = new SolidColorBrush(Colors.Transparent);
+                                ApplyWhiteForegroundToChildren(block);
+                                System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Text changed - Cleared bindings and re-applied white foreground, transparent background");
+                            });
+                        }
+                    });
+                    
+                    // Also handle LayoutUpdated to catch theme changes
+                    contentMarkdown.LayoutUpdated += (s, e) =>
+                    {
+                        if (s is MarkdownTextBlock block)
+                        {
+                            block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                            block.Foreground = WhiteBrush;
+                            block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                            block.Background = new SolidColorBrush(Colors.Transparent);
+                            ApplyWhiteForegroundToChildren(block);
+                        }
+                    };
+                    
+                    // Set up periodic timer to re-apply white foreground and transparent background (catches elements recreated during streaming)
+                    var timer = _dispatcherQueue?.CreateTimer();
+                    if (timer != null)
+                    {
+                        timer.Interval = TimeSpan.FromMilliseconds(100); // Check every 100ms
+                        timer.IsRepeating = true;
+                        timer.Tick += (s, e) =>
+                        {
+                            if (contentMarkdown != null)
+                            {
+                                contentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                contentMarkdown.Foreground = WhiteBrush;
+                                contentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                contentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
+                                ApplyWhiteForegroundToChildren(contentMarkdown);
+                            }
+                        };
+                        timer.Start();
+                        _markdownTimers[contentMarkdown] = timer;
+                    }
                     
                     stackPanel.Children.Add(contentMarkdown);
                 }
@@ -815,14 +971,80 @@ namespace ChatApp.Pages
                         }
                         
                         // Add MarkdownTextBlock with markdown content
+                        // Default style will apply white foreground automatically, but set explicitly as backup
                         var contentMarkdown = new MarkdownTextBlock
                         {
                             Name = "ContentMarkdownTextBlock",
                             Text = message.Content,
                             TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                            Foreground = new SolidColorBrush(Colors.White),
+                            Foreground = WhiteBrush, // Explicit - prevents theme override
+                            Background = new SolidColorBrush(Colors.Transparent), // Explicit - prevents theme-aware background
                             IsTextSelectionEnabled = true
                         };
+                        
+                        // Force white foreground and transparent background after control loads (backup in case style doesn't apply)
+                        contentMarkdown.Loaded += (s, e) =>
+                        {
+                            if (s is MarkdownTextBlock block)
+                            {
+                                block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                block.Foreground = WhiteBrush;
+                                block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                block.Background = new SolidColorBrush(Colors.Transparent);
+                                System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Loaded - Cleared bindings and set Foreground to White, Background to Transparent");
+                                ApplyWhiteForegroundToChildren(block);
+                            }
+                        };
+                        
+                        // CRITICAL: Hook into TextChanged to re-apply white foreground and transparent background when content updates
+                        contentMarkdown.RegisterPropertyChangedCallback(MarkdownTextBlock.TextProperty, (s, dp) =>
+                        {
+                            if (s is MarkdownTextBlock block)
+                            {
+                                _dispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Normal, () =>
+                                {
+                                    block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                    block.Foreground = WhiteBrush;
+                                    block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                    block.Background = new SolidColorBrush(Colors.Transparent);
+                                    ApplyWhiteForegroundToChildren(block);
+                                    System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Text changed - Cleared bindings and re-applied white foreground, transparent background");
+                                });
+                            }
+                        });
+                        
+                        contentMarkdown.LayoutUpdated += (s, e) =>
+                        {
+                            if (s is MarkdownTextBlock block)
+                            {
+                                block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                block.Foreground = WhiteBrush;
+                                block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                block.Background = new SolidColorBrush(Colors.Transparent);
+                                ApplyWhiteForegroundToChildren(block);
+                            }
+                        };
+                        
+                        // Set up periodic timer to re-apply white foreground and transparent background (catches elements recreated during streaming)
+                        var timer2 = _dispatcherQueue?.CreateTimer();
+                        if (timer2 != null)
+                        {
+                            timer2.Interval = TimeSpan.FromMilliseconds(100);
+                            timer2.IsRepeating = true;
+                            timer2.Tick += (s, e) =>
+                            {
+                                if (contentMarkdown != null)
+                                {
+                                    contentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                    contentMarkdown.Foreground = WhiteBrush;
+                                    contentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                    contentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
+                                    ApplyWhiteForegroundToChildren(contentMarkdown);
+                                }
+                            };
+                            timer2.Start();
+                            _markdownTimers[contentMarkdown] = timer2;
+                        }
                         
                         stackPanel.Children.Add(contentMarkdown);
                     }
@@ -843,6 +1065,14 @@ namespace ChatApp.Pages
                         if (contentMarkdown.Text != message.Content)
                         {
                             contentMarkdown.Text = message.Content;
+                            // Force white foreground after update (fixes light mode issue)
+                            contentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                            contentMarkdown.Foreground = WhiteBrush;
+                            // Defer child element fix until after MarkdownTextBlock finishes rendering
+                            _dispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Normal, () =>
+                            {
+                                ApplyWhiteForegroundToChildren(contentMarkdown);
+                            });
                         }
                     }
                     else if (lastChild is TextBlock legacyContentText && legacyContentText.Name != "TypingIndicator")
@@ -853,14 +1083,80 @@ namespace ChatApp.Pages
                         {
                             stackPanel.Children.Remove(legacyContentText);
                             
+                            // Default style will apply white foreground automatically, but set explicitly as backup
                             var newContentMarkdown = new MarkdownTextBlock
                             {
                                 Name = "ContentMarkdownTextBlock",
                                 Text = message.Content,
                                 TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                                Foreground = new SolidColorBrush(Colors.White),
+                                Foreground = WhiteBrush, // Explicit - prevents theme override
+                                Background = new SolidColorBrush(Colors.Transparent), // Explicit - prevents theme-aware background
                                 IsTextSelectionEnabled = true
                             };
+                            
+                            // Force white foreground and transparent background after control loads (backup in case style doesn't apply)
+                            newContentMarkdown.Loaded += (s, e) =>
+                            {
+                                if (s is MarkdownTextBlock block)
+                                {
+                                    block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                    block.Foreground = WhiteBrush;
+                                    block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                    block.Background = new SolidColorBrush(Colors.Transparent);
+                                    System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Loaded - Cleared bindings and set Foreground to White, Background to Transparent");
+                                    ApplyWhiteForegroundToChildren(block);
+                                }
+                            };
+                            
+                            // CRITICAL: Hook into TextChanged to re-apply white foreground and transparent background when content updates
+                            newContentMarkdown.RegisterPropertyChangedCallback(MarkdownTextBlock.TextProperty, (s, dp) =>
+                            {
+                                if (s is MarkdownTextBlock block)
+                                {
+                                    _dispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Normal, () =>
+                                    {
+                                        block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                        block.Foreground = WhiteBrush;
+                                        block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                        block.Background = new SolidColorBrush(Colors.Transparent);
+                                        ApplyWhiteForegroundToChildren(block);
+                                        System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Text changed - Cleared bindings and re-applied white foreground, transparent background");
+                                    });
+                                }
+                            });
+                            
+                            newContentMarkdown.LayoutUpdated += (s, e) =>
+                            {
+                                if (s is MarkdownTextBlock block)
+                                {
+                                    block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                    block.Foreground = WhiteBrush;
+                                    block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                    block.Background = new SolidColorBrush(Colors.Transparent);
+                                    ApplyWhiteForegroundToChildren(block);
+                                }
+                            };
+                            
+                            // Set up periodic timer to re-apply white foreground and transparent background (catches elements recreated during streaming)
+                            var timer3 = _dispatcherQueue?.CreateTimer();
+                            if (timer3 != null)
+                            {
+                                timer3.Interval = TimeSpan.FromMilliseconds(100);
+                                timer3.IsRepeating = true;
+                                timer3.Tick += (s, e) =>
+                                {
+                                    if (newContentMarkdown != null)
+                                    {
+                                        newContentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                        newContentMarkdown.Foreground = WhiteBrush;
+                                        newContentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                        newContentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
+                                        ApplyWhiteForegroundToChildren(newContentMarkdown);
+                                    }
+                                };
+                                timer3.Start();
+                                _markdownTimers[newContentMarkdown] = timer3;
+                            }
                             
                             stackPanel.Children.Add(newContentMarkdown);
                         }
@@ -870,14 +1166,63 @@ namespace ChatApp.Pages
                         // Legacy support: replace RichTextBlock with MarkdownTextBlock
                         stackPanel.Children.Remove(legacyRichText);
                         
+                        // Default style will apply white foreground automatically, but set explicitly as backup
                         var newContentMarkdown = new MarkdownTextBlock
                         {
                             Name = "ContentMarkdownTextBlock",
                             Text = message.Content,
                             TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
-                            Foreground = new SolidColorBrush(Colors.White),
+                            Foreground = WhiteBrush, // Explicit - prevents theme override
+                            Background = new SolidColorBrush(Colors.Transparent), // Explicit - prevents theme-aware background
                             IsTextSelectionEnabled = true
                         };
+                        
+                        // Force white foreground and transparent background after control loads (backup in case style doesn't apply)
+                        newContentMarkdown.Loaded += (s, e) =>
+                        {
+                            if (s is MarkdownTextBlock block)
+                            {
+                                block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                block.Foreground = WhiteBrush;
+                                block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                block.Background = new SolidColorBrush(Colors.Transparent);
+                                System.Diagnostics.Debug.WriteLine($"[MarkdownTextBlock] Loaded - Cleared bindings and set Foreground to White, Background to Transparent");
+                                ApplyWhiteForegroundToChildren(block);
+                            }
+                        };
+                        
+                        newContentMarkdown.LayoutUpdated += (s, e) =>
+                        {
+                            if (s is MarkdownTextBlock block)
+                            {
+                                block.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                block.Foreground = WhiteBrush;
+                                block.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                block.Background = new SolidColorBrush(Colors.Transparent);
+                                ApplyWhiteForegroundToChildren(block);
+                            }
+                        };
+                        
+                        // Set up periodic timer to re-apply white foreground and transparent background (catches elements recreated during streaming)
+                        var timer4 = _dispatcherQueue?.CreateTimer();
+                        if (timer4 != null)
+                        {
+                            timer4.Interval = TimeSpan.FromMilliseconds(100);
+                            timer4.IsRepeating = true;
+                            timer4.Tick += (s, e) =>
+                            {
+                                if (newContentMarkdown != null)
+                                {
+                                    newContentMarkdown.ClearValue(MarkdownTextBlock.ForegroundProperty);
+                                    newContentMarkdown.Foreground = WhiteBrush;
+                                    newContentMarkdown.ClearValue(MarkdownTextBlock.BackgroundProperty);
+                                    newContentMarkdown.Background = new SolidColorBrush(Colors.Transparent);
+                                    ApplyWhiteForegroundToChildren(newContentMarkdown);
+                                }
+                            };
+                            timer4.Start();
+                            _markdownTimers[newContentMarkdown] = timer4;
+                        }
                         
                         stackPanel.Children.Add(newContentMarkdown);
                     }
