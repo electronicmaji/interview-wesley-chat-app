@@ -3,7 +3,7 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
     
-    <Grid>
+    <Grid Padding="0,32,0,0">
         <Grid.RowDefinitions>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
@@ -16,7 +16,7 @@
                       HorizontalScrollBarVisibility="Disabled"
                       ZoomMode="Disabled">
             <StackPanel x:Name="MessagesPanel"
-                       Padding="16,16,180,16">
+                       Padding="16,24,180,16">
                 <!-- Messages will be added here dynamically -->
             </StackPanel>
         </ScrollViewer>
