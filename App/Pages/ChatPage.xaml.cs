@@ -5,20 +5,16 @@ using System.Linq;
 using System.Threading.Tasks;
 using ChatApp.Models;
 using ChatApp.Services;
-using CommunityToolkit.WinUI.UI.Controls;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
-using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
-using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Text;
 using Windows.UI;
 using Windows.UI.Core;
-using Windows.UI.Text;
 
 namespace ChatApp.Pages
 {
@@ -30,6 +26,9 @@ namespace ChatApp.Pages
         private bool _isStreaming = false;
         private DispatcherQueueTimer? _typingIndicatorTimer;
         private TextBlock? _typingIndicatorTextBlock;
+        // Animation state tracking - cleaned up when containers are removed
+        private readonly Dictionary<TextBlock, (int wordCount, string lastText)> _animatedWordStates = new Dictionary<TextBlock, (int, string)>();
+        private readonly Dictionary<TextBlock, Task> _animationTasks = new Dictionary<TextBlock, Task>();
 
         public ChatPage()
         {
@@ -57,7 +56,38 @@ namespace ChatApp.Pages
         {
             StopTypingIndicatorAnimation();
             _typingIndicatorTextBlock = null; // Clear reference on cleanup
+            
+            // Clean up animation state dictionaries to prevent memory leaks
+            _animatedWordStates.Clear();
+            _animationTasks.Clear();
+            
             _pythonBridge?.Dispose();
+        }
+        
+        private void CleanupAnimationStateForContainer(FrameworkElement container)
+        {
+            // Clean up animation state for TextBlocks in this container
+            if (container is Border border && border.Child is StackPanel stackPanel)
+            {
+                foreach (var child in stackPanel.Children)
+                {
+                    TextBlock? textBlock = null;
+                    if (child is Border childBorder && childBorder.Child is TextBlock tb1)
+                    {
+                        textBlock = tb1;
+                    }
+                    else if (child is TextBlock tb2)
+                    {
+                        textBlock = tb2;
+                    }
+                    
+                    if (textBlock != null)
+                    {
+                        _animatedWordStates.Remove(textBlock);
+                        _animationTasks.Remove(textBlock);
+                    }
+                }
+            }
         }
         
         private void StartTypingIndicatorAnimation()
@@ -122,16 +152,23 @@ namespace ChatApp.Pages
             // _typingIndicatorTextBlock = null;
         }
         
-        private async void AnimateTextUpdate(FrameworkElement element)
+        private async Task AnimateTextUpdate(FrameworkElement element, string? targetText = null)
         {
-            // For TextBlock, try word-by-word animation; for MarkdownTextBlock, use fade-in
-            if (element is TextBlock textBlock && !string.IsNullOrEmpty(textBlock.Text))
+            // For TextBlock, use word-by-word animation; for other elements, use fade-in
+            if (element is TextBlock textBlock)
             {
-                await AnimateTextWordByWord(textBlock);
+                var textToAnimate = targetText ?? textBlock.Text;
+                if (!string.IsNullOrEmpty(textToAnimate))
+                {
+                    // Track animation task so we can wait for it
+                    var animationTask = AnimateTextWordByWord(textBlock, textToAnimate);
+                    _animationTasks[textBlock] = animationTask;
+                    await animationTask;
+                }
             }
             else
             {
-                // For MarkdownTextBlock or other elements, use fade-in
+                // For other elements, use fade-in
                 await AnimateFadeIn(element);
             }
         }
@@ -176,44 +213,84 @@ namespace ChatApp.Pages
             System.Diagnostics.Debug.WriteLine($"[FadeIn] Animation started: 0.5 -> 1.0");
         }
         
-        private async Task AnimateTextWordByWord(TextBlock textBlock)
+        private async Task AnimateTextWordByWord(TextBlock textBlock, string? targetText = null)
         {
-            var fullText = textBlock.Text;
+            // Use targetText if provided (to avoid reading from TextBlock that may be cleared)
+            // Otherwise read from TextBlock
+            var fullText = targetText ?? textBlock.Text;
             if (string.IsNullOrEmpty(fullText))
                 return;
             
             // Split text into words while preserving spaces
-            var words = System.Text.RegularExpressions.Regex.Split(fullText, @"(\s+)");
+            var allWords = System.Text.RegularExpressions.Regex.Split(fullText, @"(\s+)")
+                .Where(w => !string.IsNullOrEmpty(w))
+                .ToArray();
             
-            // Store the original text content
-            var originalText = fullText;
+            // Check if this is a continuation of previous text or a new text
+            int startIndex = 0;
+            bool isNewText = false;
             
-            // Clear and rebuild with Inlines for word-by-word control
-            // For word-by-word animation effect, we'll use a progressive opacity increase
-            // that feels like words appearing sequentially
-            textBlock.Opacity = 0.3;
-            
-            // Calculate duration based on word count for word-by-word feel
-            var wordCount = words.Count(w => !string.IsNullOrWhiteSpace(w));
-            var totalDuration = Math.Min(1500, 800 + (wordCount * 50)); // Max 1.5s, or 800ms + 50ms per word
-            
-            var fadeAnimation = new DoubleAnimation
+            if (_animatedWordStates.TryGetValue(textBlock, out var previousState))
             {
-                From = 0.3,
-                To = 1.0,
-                Duration = TimeSpan.FromMilliseconds(totalDuration),
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-                FillBehavior = FillBehavior.HoldEnd
-            };
+                var (previousWordCount, previousLastText) = previousState;
+                
+                // Check if this is a continuation (text was appended) or completely new
+                if (fullText.StartsWith(previousLastText))
+                {
+                    // Text was appended - continue from where we left off
+                    startIndex = previousWordCount;
+                }
+                else
+                {
+                    // Text completely changed - start fresh
+                    isNewText = true;
+                    startIndex = 0;
+                }
+            }
+            else
+            {
+                // First time animating this TextBlock
+                isNewText = true;
+            }
             
-            Storyboard.SetTarget(fadeAnimation, textBlock);
-            Storyboard.SetTargetProperty(fadeAnimation, "Opacity");
+            // Only animate new words (streaming support)
+            if (startIndex >= allWords.Length)
+            {
+                return; // Already fully animated
+            }
             
-            var storyboard = new Storyboard();
-            storyboard.Children.Add(fadeAnimation);
-            storyboard.Begin();
+            // If this is a new text (or text changed completely), clear for typewriter effect
+            if (isNewText || startIndex == 0)
+            {
+                textBlock.Text = "";
+                textBlock.Opacity = 1.0; // Ensure fully visible
+            }
             
-            System.Diagnostics.Debug.WriteLine($"[WordByWord] Animating {wordCount} words over {totalDuration}ms");
+            // Build text progressively from startIndex using StringBuilder for efficiency
+            var textBuilder = new System.Text.StringBuilder();
+            for (int j = 0; j < startIndex; j++)
+            {
+                textBuilder.Append(allWords[j]);
+            }
+            
+            // Add words one by one with delay (typewriter effect)
+            for (int i = startIndex; i < allWords.Length; i++)
+            {
+                // Add current word using StringBuilder
+                textBuilder.Append(allWords[i]);
+                var currentText = textBuilder.ToString();
+                textBlock.Text = currentText;
+                
+                // Update tracked state
+                _animatedWordStates[textBlock] = (i + 1, currentText);
+                
+                // Delay between words (typewriter effect speed)
+                // Adjust delay based on context: thinking is faster, content is slower
+                int delayMs = 30; // Faster for thinking (30ms per word)
+                await Task.Delay(delayMs);
+            }
+            
+            System.Diagnostics.Debug.WriteLine($"[WordByWord] Animated {allWords.Length - startIndex} new words (total: {allWords.Length}, started from {startIndex})");
         }
 
         private async void ChatPage_Loaded(object sender, RoutedEventArgs e)
@@ -273,7 +350,7 @@ namespace ChatApp.Pages
                 // The KeyboardAccelerator will handle Enter without Shift
                 try
                 {
-                    var keyboardState = InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift);
+                    var keyboardState = Windows.UI.Core.CoreWindow.GetForCurrentThread().GetKeyState(Windows.System.VirtualKey.Shift);
                     bool isShiftPressed = (keyboardState & Windows.UI.Core.CoreVirtualKeyStates.Down) == Windows.UI.Core.CoreVirtualKeyStates.Down;
                     
                     if (isShiftPressed)
@@ -346,6 +423,7 @@ namespace ChatApp.Pages
             {
                 ShowError($"Error sending message: {ex.Message}");
                 _messages.Remove(aiMessage);
+                CleanupAnimationStateForContainer(aiMessageContainer);
                 MessagesPanel.Children.Remove(aiMessageContainer);
             }
             finally
@@ -594,38 +672,15 @@ namespace ChatApp.Pages
                 }
                 else if (!string.IsNullOrEmpty(message.Content))
                 {
-                    var markdownText = new MarkdownTextBlock
+                    // Use TextBlock for word-by-word animation (instead of MarkdownTextBlock)
+                    var contentText = new TextBlock
                     {
                         Text = message.Content,
                         Foreground = new SolidColorBrush(Colors.White),
-                        TextWrapping = TextWrapping.Wrap,
-                        IsTextSelectionEnabled = true
+                        TextWrapping = TextWrapping.Wrap
                     };
                     
-                    // Apply custom style if available (forces white foreground)
-                    try
-                    {
-                        var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
-                        if (style != null)
-                        {
-                            markdownText.Style = style;
-                        }
-                    }
-                    catch
-                    {
-                        // Style not found - continue with explicit Foreground setting
-                    }
-                    
-                    // Re-apply foreground after control is loaded to ensure it overrides any theme defaults
-                    markdownText.Loaded += (s, e) =>
-                    {
-                        if (s is MarkdownTextBlock mtb)
-                        {
-                            mtb.Foreground = new SolidColorBrush(Colors.White);
-                        }
-                    };
-                    
-                    stackPanel.Children.Add(markdownText);
+                    stackPanel.Children.Add(contentText);
                 }
             }
             else
@@ -644,7 +699,7 @@ namespace ChatApp.Pages
             return border;
         }
 
-        private void UpdateMessageUI(Message message, FrameworkElement container)
+        private async void UpdateMessageUI(Message message, FrameworkElement container)
         {
             if (container is Border border && border.Child is StackPanel stackPanel)
             {
@@ -657,15 +712,31 @@ namespace ChatApp.Pages
                         var newThinkingText = "💭 Thinking: " + message.Thinking;
                         if (thinkingText.Text != newThinkingText)
                         {
-                            thinkingText.Text = newThinkingText;
                             existingThinkingBorder.Visibility = string.IsNullOrEmpty(message.Thinking) 
                                 ? Visibility.Collapsed 
                                 : Visibility.Visible;
                             
+                            // Check if this is a new text or continuation
+                            bool isNewThinking = string.IsNullOrEmpty(thinkingText.Text) || 
+                                                !newThinkingText.StartsWith(thinkingText.Text);
+                            
+                            // For new text, clear immediately to prevent flash
+                            // Then pass target text to animation so it knows what to animate
+                            if (isNewThinking)
+                            {
+                                thinkingText.Text = ""; // Clear immediately to prevent flash
+                            }
+                            else
+                            {
+                                thinkingText.Text = newThinkingText; // Set for continuation
+                            }
+                            
                             // Animate thinking text updates when it changes - pass TextBlock for word-by-word
+                            // Pass target text explicitly so animation can use it even if TextBlock is cleared
+                            // Wait for thinking animation to complete before showing content
                             if (!string.IsNullOrEmpty(message.Thinking))
                             {
-                                AnimateTextUpdate(thinkingText);
+                                await AnimateTextUpdate(thinkingText, newThinkingText);
                             }
                         }
                     }
@@ -681,9 +752,10 @@ namespace ChatApp.Pages
                         Margin = new Thickness(0, 0, 0, 8)
                     };
 
+                    // Create TextBlock - start empty to prevent flash before animation
                     var newThinkingText = new TextBlock
                     {
-                        Text = "💭 Thinking: " + message.Thinking,
+                        Text = "", // Start empty - animation will populate it
                         Foreground = new SolidColorBrush(Colors.White),
                         TextWrapping = TextWrapping.Wrap,
                         FontStyle = Windows.UI.Text.FontStyle.Italic
@@ -691,6 +763,10 @@ namespace ChatApp.Pages
 
                     newThinkingBorder.Child = newThinkingText;
                     stackPanel.Children.Insert(0, newThinkingBorder);
+                    
+                    // Set target text and animate - pass target text to animation
+                    var targetThinkingText = "💭 Thinking: " + message.Thinking;
+                    _ = AnimateTextUpdate(newThinkingText, targetThinkingText); // Fire and forget for new elements
                 }
 
                 // Update content - replace typing indicator with actual content when it arrives
@@ -705,85 +781,54 @@ namespace ChatApp.Pages
                         _typingIndicatorTextBlock = null; // Explicitly clear reference when removing
                         stackPanel.Children.Remove(typingIndicator);
                         
-                        // Add MarkdownTextBlock with content
-                        var markdownText = new MarkdownTextBlock
+                        // Wait for thinking animation to complete before showing content
+                        // Check if thinking is animating
+                        TextBlock? thinkingText = null;
+                        if (stackPanel.Children.Count > 0 && stackPanel.Children[0] is Border thinkingBorder && thinkingBorder.Child is TextBlock tb)
+                        {
+                            thinkingText = tb;
+                            if (_animationTasks.TryGetValue(thinkingText, out var thinkingTask))
+                            {
+                                await thinkingTask; // Wait for thinking to complete
+                            }
+                        }
+                        
+                        // Add TextBlock with content (for word-by-word animation)
+                        var contentText = new TextBlock
                         {
                             Text = message.Content,
                             Foreground = new SolidColorBrush(Colors.White),
-                            TextWrapping = TextWrapping.Wrap,
-                            IsTextSelectionEnabled = true
+                            TextWrapping = TextWrapping.Wrap
                         };
                         
-                        try
-                        {
-                            var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
-                            if (style != null)
-                            {
-                                markdownText.Style = style;
-                            }
-                        }
-                        catch { }
+                        stackPanel.Children.Add(contentText);
                         
-                        markdownText.Loaded += (s, e) =>
-                        {
-                            if (s is MarkdownTextBlock mtb)
-                            {
-                                mtb.Foreground = new SolidColorBrush(Colors.White);
-                            }
-                        };
-                        
-                        stackPanel.Children.Add(markdownText);
-                        
-                        // Animate the new content appearing
-                        AnimateTextUpdate(markdownText);
-                    }
-                    else if (lastChild is MarkdownTextBlock markdownText)
-                    {
-                        // Check if content actually changed (avoid unnecessary animations)
-                        if (markdownText.Text != message.Content)
-                        {
-                            // Store old content length to detect new additions
-                            var oldLength = markdownText.Text?.Length ?? 0;
-                            var newLength = message.Content?.Length ?? 0;
-                            
-                            // Only animate if we're adding new content (streaming), not replacing
-                            bool shouldAnimate = newLength > oldLength;
-                            
-                            markdownText.Text = message.Content;
-                            
-                            // Ensure foreground remains white for readability on dark background
-                            // Re-apply style and foreground to override any theme defaults
-                            try
-                            {
-                                var style = Application.Current.Resources["MessageMarkdownStyle"] as Style;
-                                if (style != null)
-                                {
-                                    markdownText.Style = style;
-                                }
-                            }
-                            catch
-                            {
-                                // Style not found - continue with explicit Foreground setting
-                            }
-                            markdownText.Foreground = new SolidColorBrush(Colors.White);
-                            
-                            // Animate only when streaming new content
-                            if (shouldAnimate && newLength > 0)
-                            {
-                                // Wrap in a container to animate instead of the MarkdownTextBlock directly
-                                // This avoids MarkdownTextBlock resetting properties during re-render
-                                AnimateTextUpdate(markdownText);
-                            }
-                        }
+                        // Animate the new content appearing with word-by-word
+                        await AnimateTextUpdate(contentText);
                     }
                     else if (lastChild is TextBlock contentText && contentText.Name != "TypingIndicator")
                     {
-                        contentText.Text = message.Content;
-                        // Ensure foreground remains white for readability on dark background
-                        contentText.Foreground = new SolidColorBrush(Colors.White);
+                        // Wait for thinking animation to complete before updating content
+                        TextBlock? thinkingText = null;
+                        if (stackPanel.Children.Count > 0 && stackPanel.Children[0] is Border thinkingBorder && thinkingBorder.Child is TextBlock tb)
+                        {
+                            thinkingText = tb;
+                            if (_animationTasks.TryGetValue(thinkingText, out var thinkingTask))
+                            {
+                                await thinkingTask; // Wait for thinking to complete
+                            }
+                        }
                         
-                        // Animate text update with subtle fade-in
-                        AnimateTextUpdate(contentText);
+                        // Only update if content changed
+                        if (contentText.Text != message.Content)
+                        {
+                            contentText.Text = message.Content;
+                            // Ensure foreground remains white for readability on dark background
+                            contentText.Foreground = new SolidColorBrush(Colors.White);
+                            
+                            // Animate text update with word-by-word
+                            await AnimateTextUpdate(contentText);
+                        }
                     }
                 }
             }

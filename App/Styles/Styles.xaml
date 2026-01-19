@@ -1,11 +1,6 @@
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:controls="using:CommunityToolkit.WinUI.UI.Controls">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     
-    <!-- Style for MarkdownTextBlock in message bubbles - forces white foreground for readability on dark backgrounds -->
-    <Style TargetType="controls:MarkdownTextBlock" x:Key="MessageMarkdownStyle">
-        <Setter Property="Foreground" Value="White"/>
-        <Setter Property="Background" Value="Transparent"/>
-    </Style>
+    <!-- Styles can be added here as needed -->
 </ResourceDictionary>

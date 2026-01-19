@@ -13,6 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using ChatApp.Models;
+using ChatApp.Utilities;
 using Microsoft.Win32;
 
 namespace ChatApp.Services
@@ -87,37 +88,13 @@ namespace ChatApp.Services
         private string? FindBundledBackendExecutable()
         {
             // Strategy 1: Check in {app}\backend\chat_backend.exe (installed location)
-            // AppContext.BaseDirectory is the directory where the executable is running from
-            var appBaseDir = AppContext.BaseDirectory ?? AppDomain.CurrentDomain.BaseDirectory;
-            var bundledPath = Path.Combine(appBaseDir, "backend", "chat_backend.exe");
-            if (File.Exists(bundledPath))
+            var bundledPath = PathHelper.ResolveFilePath("backend\\chat_backend.exe");
+            if (bundledPath != null)
             {
                 return bundledPath;
             }
 
-            // Strategy 2: Check relative to assembly location (for installed apps)
-            try
-            {
-                var assemblyLocation = Assembly.GetExecutingAssembly().Location;
-                if (!string.IsNullOrEmpty(assemblyLocation))
-                {
-                    var assemblyDir = Path.GetDirectoryName(assemblyLocation);
-                    if (!string.IsNullOrEmpty(assemblyDir))
-                    {
-                        bundledPath = Path.Combine(assemblyDir, "backend", "chat_backend.exe");
-                        if (File.Exists(bundledPath))
-                        {
-                            return bundledPath;
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore errors getting assembly location
-            }
-
-            // Strategy 3: Check in backend directory relative to app (development build test)
+            // Strategy 2: Check in backend/dist (development build)
             var backendPath = FindBackendDirectory();
             if (backendPath != null)
             {
@@ -133,44 +110,8 @@ namespace ChatApp.Services
 
         private string? FindBackendDirectory()
         {
-            // Strategy 1: Check current working directory
-            var currentDir = Directory.GetCurrentDirectory();
-            var backendPath = Path.Combine(currentDir, "backend");
-            if (Directory.Exists(backendPath))
-            {
-                return backendPath;
-            }
-
-            // Strategy 2: Check parent of current directory
-            var parentDir = Directory.GetParent(currentDir)?.FullName;
-            if (parentDir != null)
-            {
-                backendPath = Path.Combine(parentDir, "backend");
-                if (Directory.Exists(backendPath))
-                {
-                    return backendPath;
-                }
-            }
-
-            // Strategy 3: Navigate up from AppDomain.CurrentDomain.BaseDirectory (where app is running)
-            // App is typically in App\bin\x64\Debug\net8.0-windows10.0.19041.0\
-            // We need to go up to the project root where backend\ is located
-            var appBaseDir = AppDomain.CurrentDomain.BaseDirectory;
-            var searchDir = new DirectoryInfo(appBaseDir);
-            
-            // Search up to 6 levels to find the project root (where backend folder is)
-            for (int i = 0; i < 6 && searchDir != null; i++)
-            {
-                backendPath = Path.Combine(searchDir.FullName, "backend");
-                if (Directory.Exists(backendPath))
-                {
-                    return backendPath;
-                }
-                
-                searchDir = searchDir.Parent;
-            }
-
-            return null;
+            // Use PathHelper to find backend directory
+            return PathHelper.ResolveDirectoryPath("backend", "backend");
         }
 
         private void KillExistingServersOnPort(int port)
@@ -772,17 +713,60 @@ namespace ChatApp.Services
         {
             if (_pythonProcess != null && !_pythonProcess.HasExited)
             {
-                _pythonProcess.Kill();
-                _pythonProcess.WaitForExit(1000);
-                _pythonProcess = null;
+                try
+                {
+                    var pid = _pythonProcess.Id;
+                    
+                    // Kill the process tree (main process + all children) using taskkill
+                    // The /T flag ensures child processes are also killed
+                    var killInfo = new ProcessStartInfo
+                    {
+                        FileName = "taskkill",
+                        Arguments = $"/PID {pid} /F /T", // /F = force, /T = kill child processes too
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+
+                    using (var killProcess = Process.Start(killInfo))
+                    {
+                        killProcess?.WaitForExit(1000);
+                        System.Diagnostics.Debug.WriteLine($"[PythonBridge] Killed process tree (PID: {pid})");
+                    }
+                    
+                    _pythonProcess.WaitForExit(1000);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[PythonBridge] Error killing process tree: {ex.Message}");
+                    // Fallback: try regular Kill() if taskkill fails
+                    try
+                    {
+                        _pythonProcess.Kill();
+                        _pythonProcess.WaitForExit(1000);
+                    }
+                    catch
+                    {
+                        // Process might already be gone
+                    }
+                }
+                finally
+                {
+                    _pythonProcess?.Dispose();
+                    _pythonProcess = null;
+                }
             }
+            
+            // Also kill any processes using port 8765 (safety net for orphaned processes)
+            KillExistingServersOnPort(8765);
+            
             _isInitialized = false;
         }
 
         public void Dispose()
         {
-            Shutdown();
-            _pythonProcess?.Dispose();
+            Shutdown(); // Shutdown already handles killing and disposing the process
             _httpClient?.Dispose();
         }
     }
